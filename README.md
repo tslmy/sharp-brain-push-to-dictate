@@ -12,6 +12,8 @@ on the device (i.MX28, ARM926EJ-S, no FPU/NEON, 128 MB RAM) with
   "Transcribing..." HUD on the framebuffer, runs `moonstt`, types the result.
 - **`moonstt-ptt`**: a tiny Enter-to-record shell script for testing over SSH.
 
+Interactive explainer: <https://tslmy.github.io/sharp-brain-push-to-dictate/> (GitHub Pages, from `docs/`).
+
 Speed is the catch: about **5x real time** (a 5 s sentence takes ~25 s). It is
 for note-taking, not live captions.
 

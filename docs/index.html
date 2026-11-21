@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hold-to-talk dictation on an electronic dictionary</title>
+<meta name="description" content="How sharp-brain-push-to-dictate fits Moonshine Tiny speech-to-text onto a SHARP Brain: an ARM926 with no FPU, 128 MB of RAM, and a HOME key.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='6' y='1' width='4' height='8' rx='2' fill='%23b3402a'/%3E%3Cpath d='M3 8a5 5 0 0 0 10 0M8 13v2' stroke='%23b3402a' fill='none' stroke-width='1.4'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="site"><a href="https://github.com/tslmy/sharp-brain-push-to-dictate">sharp-brain-push-to-dictate</a></header>
+<article>
+<h1>Hold-to-talk dictation on an electronic dictionary</h1>
+<div class="prose">
+<p class="lede"><em>How a 27-million-parameter speech model, <code>moonstt</code>, fits on a SHARP Brain: hold HOME, speak, let go, and the words appear at the cursor. Nothing leaves the device.</em></p>
+
+<p class="reading-guide">The boxed figures are live. Click the pipeline stages, drag the sliders, and hold the HOME button in the last figure. Numbers come from the repository's README and source; where a number is not measured, the page says so. Numbered notes open on tap.</p>
+
+<p>SHARP Brain is a line of Japanese electronic dictionaries. Under the hood they are small ARM computers, and the <a href="https://github.com/brain-hackers/buildbrain">Brainux</a> project runs Linux on them. This project teaches one of them to take dictation: hold <strong>HOME</strong>, speak, release. A red pill appears at the top of the screen while you talk, turns amber while the device thinks, and then the text is typed where your cursor is.<span class="sidenote-wrap"><label for="s1" class="sn-num"></label><input type="checkbox" id="s1" class="sn-toggle"><span class="sidenote">“Typed” is literal. The daemon presses keys on a virtual keyboard, so any program that accepts typing accepts dictation.</span></span></p>
+
+<nav class="toc" aria-label="Contents">
+<h2>Contents</h2>
+<ol>
+<li><a href="#hardware">Why this is hard</a></li>
+<li><a href="#model">Choosing a model</a></li>
+<li><a href="#pipeline">The pipeline</a></li>
+<li><a href="#int8">Weights as int8, packed for the multiplier</a></li>
+<li><a href="#speed">How fast is it?</a></li>
+<li><a href="#failed">Things that did not help</a></li>
+<li><a href="#daemon">The hold-to-talk daemon</a></li>
+<li><a href="#install">Installing it</a></li>
+<li><a href="#limits">Honest limitations</a></li>
+</ol>
+</nav>
+
+<section id="hardware">
+<h2>1. Why this is hard</h2>
+<p>Speech recognition is usually a job for a phone-class CPU or a GPU. The PW-SA3 and PW-SH3 have neither.</p>
+<div class="tw"><table>
+<thead><tr><th>Part</th><th>What it means for us</th></tr></thead>
+<tbody>
+<tr><td>i.MX28, ARM926EJ-S core at ~454 MHz, ARMv5TE</td><td>One instruction at a time, in order</td></tr>
+<tr><td>No FPU</td><td>Every <code>float</code> operation is a software routine</td></tr>
+<tr><td>No SIMD, no NEON</td><td>One number at a time, apart from a few 16-bit multiply-accumulate instructions</td></tr>
+<tr><td>16 KB data cache</td><td>The working set has to be tiny, or the CPU waits for memory</td></tr>
+<tr><td>128 MB of RAM</td><td>The model is memory-mapped; the README asks for about 64 MB free and 28 MB of storage</td></tr>
+<tr><td>A 27M-parameter model</td><td>Each second of audio costs millions of multiply-adds</td></tr>
+</tbody></table></div>
+<p>So the whole project is one question asked many times: <em>what can we do with integers, a cache and a multiplier that takes two 16-bit pairs?</em></p>
+</section>
+
+<section id="model">
+<h2>2. Choosing a model</h2>
+<p>We use <a href="https://huggingface.co/UsefulSensors/moonshine-tiny">Moonshine Tiny</a> (Useful Sensors, MIT licence): 27M parameters, English only, an encoder-decoder Transformer with 6 layers each side, width 288, 8 attention heads. The weights are pinned to one Hugging Face revision and converted by <code>tools/convert.py</code> into a single 27.5 MB <code>model.bin</code> plus a small tokenizer file.</p>
+<p>Two alternatives were looked at and put aside. These figures come from the comparison made while choosing, not from a file in this repository, so treat them as notes rather than benchmarks:</p>
+<ul>
+<li><strong>Whistle (Cactus).</strong> An unusual architecture, no Japanese, and only about 1.4× fewer multiply-accumulates. Not enough gain to justify porting something exotic.</li>
+<li><strong>Moonshine v2 Tiny.</strong> About 1.3× <em>more</em> compute than v1 Tiny. Slower, on a machine that is already the bottleneck.</li>
+</ul>
+<p>Moonshine v1 Tiny is also friendly to a port: plain attention, GELU, layer norm, and a convolutional front end that turns raw 16 kHz audio into frames, with no spectrogram step.</p>
+</section>
+
+<section id="pipeline">
+<h2>3. The pipeline</h2>
+<p>Hold the key and <code>arecord</code> records 44.1 kHz stereo from the codec. On release the daemon runs <code>moonstt</code> on the WAV file. Click a stage.</p>
+<figure class="widget wide" data-w="pipe">
+<figcaption><strong>Try it: from microphone to typed text.</strong> Click or tab to a stage. Stage names under the boxes match the profiler counters printed by <code>moonstt -v</code>.</figcaption>
+<noscript><p>This figure needs JavaScript.</p></noscript>
+</figure>
+<p class="note">The README does not record per-stage times, so none are shown here. Run <code>moonstt -v clip.wav</code> on your own device to see them: it prints the audio length, encoder time, decoder time, token count and real-time factor, plus one line per profiler counter.</p>
+</section>
+
+<section id="int8">
+<h2>4. Weights as int8, packed for the multiplier</h2>
+<p>Each row of every weight matrix gets one scale: its largest absolute value divided by 127. Weights are rounded to whole numbers from −127 to 127. Activations stay in 16-bit integers (12-bit values with a dynamic power-of-two scale). The ARMv5TE instructions <code>SMLABB</code> and <code>SMLATT</code> multiply the bottom or top 16-bit halves of two registers and add to an accumulator.</p>
+<p>To feed them without unpacking, <code>convert.py</code> stores each weight <em>offset-binary</em> (add 128, so it is 1 to 255) and packs four weights into one 32-bit word in the byte order <code>k, k+2, k+1, k+3</code>. Then <code>x &amp; 0x00ff00ff</code> leaves weights <code>k</code> and <code>k+1</code> in two 16-bit lanes, and <code>(x &gt;&gt; 8) &amp; 0x00ff00ff</code> leaves <code>k+2</code> and <code>k+3</code>. The extra 128 is cancelled afterwards by subtracting 128 × the sum of the activations.<span class="sidenote-wrap"><label for="s2" class="sn-num"></label><input type="checkbox" id="s2" class="sn-toggle"><span class="sidenote">In <code>moonstt.c</code>: <code>ar[j] - 128 * sm[t]</code>.</span></span></p>
+<figure class="widget wide" data-w="quant">
+<figcaption><strong>Try it: one row of eight weights.</strong> Move the outlier slider and watch the scale stretch to fit it: every other weight gets coarser. The bits slider is a what-if; the real format is 8-bit.</figcaption>
+<noscript><p>This figure needs JavaScript.</p></noscript>
+</figure>
+</section>
+
+<section id="speed">
+<h2>5. How fast is it?</h2>
+<p>The matrix kernel processes <strong>2 weight rows × 2 frames</strong> per pass, so every loaded word is used twice and the accumulators stay in registers. Weights are tiled in K-chunks so the 16 KB data cache stays hot. In a cache-friendly loop that reaches roughly 230 million multiply-accumulates per second; on real data it is about 140. The remaining gap is memory, plus the parts still in soft-float: layer norm, rotary embeddings and residuals.</p>
+<figure class="widget wide" data-w="rtf">
+<figcaption><strong>Try it: how long will I wait?</strong> The curve is drawn through the README's measurements (2 s ≈ 4.8×, 4–6 s ≈ 5.0–5.3×, 8 s ≈ 5.5×).</figcaption>
+<noscript><p>This figure needs JavaScript.</p></noscript>
+</figure>
+</section>
+
+<section id="failed">
+<h2>6. Things that did not help</h2>
+<p>Two textbook ideas for squeezing a memory-bound loop were measured and rejected:</p>
+<div class="fail"><h4>pld prefetch</h4><p>Hinting the cache to fetch ahead. On the ARM926 it was <strong>slower</strong>.</p></div>
+<div class="fail"><h4>ldm bursts</h4><p>Loading several registers per instruction. Also <strong>slower</strong>.</p></div>
+<p>The README doesn't say why, and neither will we. The code still carries a <code>PLD()</code> macro from that experiment; the lesson is to measure on the real chip.</p>
+</section>
+
+<section id="daemon">
+<h2>7. The hold-to-talk daemon</h2>
+<p><code>moonstt-dictate</code> watches the input device for the key (default 172, <code>KEY_HOMEPAGE</code>). The rules, from <code>dictate.c</code> and the README: taps under 0.4 s are ignored; recording stops at 25 s; leading and trailing silence is trimmed, and pauses over 0.5 s are shortened, so a full stop can turn into a comma. The text is typed with a trailing space unless you pass <code>-n</code>.</p>
+<figure class="widget wide" data-w="hud">
+<figcaption><strong>Try it: the HUD, a to-scale mock of the 854×480 screen.</strong> Press and hold the HOME button (mouse, touch, or Space/Enter) and let go. Choose a typing backend and where the cursor is.</figcaption>
+<noscript><p>This figure needs JavaScript.</p></noscript>
+</figure>
+<h3>Typing backends</h3>
+<ul>
+<li><strong><code>uinput</code></strong> (preferred, automatic when <code>/dev/uinput</code> exists): a virtual US-layout keyboard, so text goes to whatever has focus, console or X. Needs <code>CONFIG_INPUT_UINPUT=y</code>, which <code>brain_defconfig</code> has off.</li>
+<li><strong><code>tty</code></strong> (fallback): <code>TIOCSTI</code> into the active virtual console. Works on the stock kernel but only reaches the console, and kernels 6.2+ may disable it (<code>dev.tty.legacy_tiocsti</code>).</li>
+</ul>
+</section>
+
+<section id="install">
+<h2>8. Installing it</h2>
+<div class="tw"><table>
+<thead><tr><th>Need</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Microphone capture in ALSA</td><td>Provided by <a href="https://github.com/brain-hackers/linux-brain/pull/41">linux-brain PR #41</a>. The codec puts the mono mic in the left slot; <code>moonstt</code> picks the louder channel and resamples to 16 kHz.</td></tr>
+<tr><td>A kernel that reports HOME</td><td>The PW-SH3 device tree leaves it unmapped (see below), or choose another key with <code>-k</code>.</td></tr>
+<tr><td><code>arecord</code> (alsa-utils)</td><td>Recording.</td></tr>
+<tr><td>~64 MB free RAM, ~28 MB storage</td><td>The model is memory-mapped.</td></tr>
+</tbody></table></div>
+<ol>
+<li><strong>Debian / Brainux:</strong> <code>make deb</code> (needs Docker), then <code>dpkg -i dist/moonstt-model_*.deb dist/moonstt_*.deb</code>. The service starts on install.</li>
+<li><strong>Buildroot:</strong> this repository is a Buildroot external tree. Add it to <code>BR2_EXTERNAL</code>, enable <code>BR2_PACKAGE_MOONSTT</code>, build the model once with <code>tools/build-model.sh model</code>.</li>
+<li><strong>By hand:</strong> <code>make</code> for static armel binaries, <code>tools/build-model.sh model</code>, then copy the files over ssh (Dropbear has no sftp, so pipe through <code>cat</code>).</li>
+</ol>
+<p>Full steps and options are in the <a href="https://github.com/tslmy/sharp-brain-push-to-dictate#readme">README</a>.</p>
+<h3>The HOME key</h3>
+<p>The matrix position exists in <code>imx28-pwsh3.dts</code> but is commented out. Replace the two <code>/* &lt;... 6 Home&gt;, */</code> comments (in <code>keymap</code> and <code>keymap-symbol</code>) with:</p>
+<pre class="diagram">&lt;0 6 KEY_HOMEPAGE&gt;,   /* Home */</pre>
+<p><code>KEY_HOMEPAGE</code> does nothing on the console, so holding it types nothing. This is the whole kernel change, and it is not merged upstream yet.</p>
+</section>
+
+<section id="limits">
+<h2>9. Honest limitations</h2>
+<ul>
+<li><strong>About 5× real time.</strong> A 5 s sentence takes about 25 s. This is for note-taking, not live captions.</li>
+<li><strong>English only.</strong> Moonshine Tiny v1 is English, and the output vocabulary is cut to ASCII tokens.</li>
+<li><strong>Kernel support needed.</strong> Mic capture (PR #41), a mapped HOME key, and for the nice typing path, <code>CONFIG_INPUT_UINPUT</code>.</li>
+<li><strong><code>TIOCSTI</code> only reaches the console.</strong> Without uinput, a GUI app gets nothing.</li>
+<li><strong>Not bit-exact.</strong> It matches the Hugging Face float reference token-for-token on most test clips; a near-tie word can differ. Background music hurts a lot.</li>
+</ul>
+</section>
+
+<p class="note">Code and licences: <a href="https://github.com/tslmy/sharp-brain-push-to-dictate">tslmy/sharp-brain-push-to-dictate</a>. Moonshine weights are MIT (Useful Sensors).</p>
+</div>
+</article>
+<footer class="site">An explainer for sharp-brain-push-to-dictate. Plain HTML, CSS and JavaScript; no network needed.</footer>
+<script src="assets/app.js"></script>
+</body>
+</html>
