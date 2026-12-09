@@ -92,3 +92,26 @@ svg.chart text{font:11px var(--sans);fill:var(--muted)}
 .fail h4{margin:.2rem 0;font:600 1rem var(--sans)}
 .fail p{margin:.3rem 0}
 @media(max-width:600px){body{font-size:1.05rem}.pipe button:not(:last-child)::after{display:none}.lab{min-width:100%}}
+/* roadmap + detours (as in the 4-bit post) */
+table.roadmap td:first-child{white-space:nowrap}
+table.roadmap th{font:600 .8rem var(--sans);text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+details.detour{margin:1.4rem 0;padding:.5rem .9rem;border:1px dashed var(--rule);border-radius:6px;font-size:1rem}
+details.detour summary{cursor:pointer;font-family:var(--sans);font-size:.95rem}
+details.detour[open] summary{margin-bottom:.4rem}
+details.detour p{margin:.5rem 0}
+/* stacked cycle bars */
+.stack{display:flex;height:2.4rem;border-radius:4px;overflow:hidden;transition:width .3s;margin-top:.6rem}
+.stack.ghost{height:.35rem;margin-top:.25rem;width:100%;background:repeating-linear-gradient(90deg,var(--rule) 0 4px,transparent 4px 8px);border-radius:2px}
+.stack .seg{border:0;border-radius:0;padding:0;min-height:0;min-width:0;color:#fff;font:600 .8rem var(--sans);cursor:pointer;opacity:.85;outline-offset:-2px}
+.stack .seg.on{opacity:1;box-shadow:inset 0 -4px 0 var(--text)}
+.stack .seg span{text-shadow:0 0 3px rgb(0 0 0/.5)}
+.legend{display:flex;flex-wrap:wrap;gap:.3rem 1rem;margin:.6rem 0 0;font-size:.82rem;color:var(--muted)}
+.legend i{display:inline-block;width:.8rem;height:.8rem;border-radius:2px;margin-right:.35rem;vertical-align:-.1rem}
+/* loop timeline */
+.tl-wrap{overflow-x:auto;margin-top:.6rem}
+svg.tl{width:100%;height:auto;display:block}
+svg.tl text{font:10px var(--sans);fill:var(--muted)}
+svg.tl text.ins{font:10px var(--mono);fill:var(--text)}
+svg.tl .hit{fill:transparent;cursor:pointer}
+svg.tl .tl-row.on .hit{fill:color-mix(in srgb,var(--hl) 25%,transparent)}
+svg.tl .tl-row.src .hit{fill:color-mix(in srgb,var(--pos) 18%,transparent)}

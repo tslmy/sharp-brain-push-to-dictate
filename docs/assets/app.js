@@ -8,8 +8,8 @@ const hex = (n, w) => n.toString(16).toUpperCase().padStart(w, '0');
 const STAGES = [
  {n:'Microphone', s:'44.1 kHz stereo', t:'Hold HOME and <code>arecord</code> captures <code>hw:0,1</code> as 16-bit stereo at 44.1 kHz. The codec puts the mono mic in one slot, so <code>moonstt</code> picks the louder channel and resamples to 16 kHz. Mic gain (<code>-g</code>, 0–7) defaults to the maximum.'},
  {n:'Trim &amp; squeeze', s:'silence handling', t:'Leading and trailing silence is cut. Inside the clip, quiet runs longer than 0.5 s are shortened to 0.24 s. Less audio means less work, and it is why a spoken full stop can come out as a comma. Taps under 0.4 s are dropped; recordings stop at 25 s.'},
- {n:'Conv front end', s:'3 convolutions', t:'Moonshine skips the spectrogram: three convolutions turn raw samples into frames of width 288. The first one has a 127-sample kernel. Counters: <code>conv1 matmul</code>, <code>conv1 tanh</code>, <code>groupnorm</code>, <code>conv2</code>, <code>conv3</code>.'},
- {n:'Encoder', s:'6 layers', t:'Six Transformer layers: self-attention (8 heads of 36), then an MLP of width 1152. Attention scores and <code>P×V</code> are integer; GELU and exp are table lookups. Counters: <code>enc linear</code>, <code>enc attention</code>, <code>enc elementwise</code>. Runs once per clip.'},
+ {n:'Conv front end', s:'3 convolutions', t:'Moonshine skips the spectrogram: three convolutions turn raw samples into frames of width 288. The first one has a 127-sample kernel. Its tanh is a table lookup and its group norm a per-channel integer multiply-add; the third convolution runs twice, on a coarse and a fine copy of its spiky input (section 8). Counters: <code>conv1 matmul</code>, <code>conv1 tanh</code>, <code>groupnorm</code>, <code>conv2</code>, <code>conv3</code>.'},
+ {n:'Encoder', s:'6 layers', t:'Six Transformer layers: self-attention (8 heads of 36), then an MLP of width 1152. Attention scores and <code>P×V</code> are integer; GELU and exp are table lookups, and layer norm writes its quantised output directly. The matrix multiplies use the hand-scheduled kernel from section 6. Counters: <code>enc linear</code>, <code>enc attention</code>, <code>enc elementwise</code>. Runs once per clip.'},
  {n:'Decoder', s:'6 layers, KV cache', t:'Six layers generating one token at a time (up to 194). Each layer attends over its own past (cached keys and values) and over the encoder output, whose cross-attention K/V are computed once (<code>cross K/V</code>) and reused for every token. Counters: <code>dec linear</code>, <code>dec attention</code>, <code>dec elementwise</code>.'},
  {n:'ASCII vocab', s:'LM head', t:'The model knows 32,000 tokens. The engine only scores tokens that are pure ASCII, plus end-of-sentence. That shrinks the final matrix multiply (<code>head</code>), and it is also why the output is English text only.'},
  {n:'Typed text', s:'uinput or TIOCSTI', t:'The daemon reads the transcript, adds a trailing space, and injects it as key presses. If nothing was recognised, the HUD says “Nothing heard” for about a second.'}
@@ -54,30 +54,33 @@ mount('quant', f => {
 });
 
 // ── 3. RTF ──
-const PTS = [[2, 4.8], [5, 5.15], [8, 5.5]];
-const rtfAt = s => s <= 2 ? 4.8 : s >= 8 ? 5.5 : (() => { for (let i = 1; i < 3; i++) if (s <= PTS[i][0]) { const [a, b] = PTS[i - 1], [c, d] = PTS[i]; return b + (d - b) * (s - a) / (c - a); } })();
+const PTS = [[2, 4.8], [5, 5.15], [8, 5.5]];            // README, device, original engine
+const EST = [[1.1, 3.3], [2.9, 3.6], [4.8, 3.5], [6.6, 3.8]]; // PC estimate, current engine
+const interp = (P, s) => { if (s <= P[0][0]) return P[0][1]; for (let i = 1; i < P.length; i++) if (s <= P[i][0]) { const [a, b] = P[i - 1], [c, d] = P[i]; return b + (d - b) * (s - a) / (c - a); } return P[P.length - 1][1]; };
 mount('rtf', f => {
   f.append($(`<div>
    <div class="row"><span class="lab">You speak for</span><input type="range" id="r-l" min="0.5" max="25" step="0.5" value="5" aria-label="Utterance length in seconds"><output id="r-lv"></output></div>
    <p class="out" id="r-out"></p>
-   <div class="row"><span class="lab">Wait</span><div class="meter"><div id="r-m1"></div><span id="r-t1"></span></div></div>
-   <div class="row"><span class="lab">Kernel, in cache</span><div class="meter"><div id="r-k1" style="width:100%;background:var(--ok)"></div><span>~230 MMAC/s</span></div></div>
-   <div class="row"><span class="lab">Kernel, real data</span><div class="meter"><div id="r-k2" style="width:61%"></div><span>~140 MMAC/s</span></div></div>
-   <svg class="chart" viewBox="0 0 400 140" role="img" aria-label="Wait time against utterance length"><g id="r-svg"></g></svg>
+   <div class="row"><span class="lab">Original engine</span><div class="meter"><div id="r-m0"></div><span id="r-t0"></span></div></div>
+   <div class="row"><span class="lab">Current engine</span><div class="meter"><div id="r-m1" style="background:var(--neg)"></div><span id="r-t1"></span></div></div>
+   <svg class="chart" viewBox="0 0 400 140" role="img" aria-label="Wait time against utterance length, original and current engine"><g id="r-svg"></g></svg>
    <p class="note" id="r-note"></p></div>`));
   const g = id => f.querySelector('#' + id);
   const draw = () => {
-    const L = +g('r-l').value, r = rtfAt(L), w = L * r;
+    const L = +g('r-l').value, r0 = interp(PTS, L), r1 = interp(EST, L), w0 = L * r0, w1 = L * r1;
     g('r-lv').textContent = L.toFixed(1) + ' s';
-    g('r-out').innerHTML = `RTF ≈ <b>${r.toFixed(1)}</b> → you wait about <b class="${w > 60 ? 'bad' : ''}">${w.toFixed(0)} s</b> after you let go` + (L > 8 ? ' <span class="note">(RTF beyond 8 s is extrapolated: not measured)</span>' : '');
-    g('r-m1').style.width = Math.min(100, w / 140 * 100) + '%'; g('r-t1').textContent = w.toFixed(0) + ' s of 140 s max';
+    g('r-out').innerHTML = `current engine: RTF ≈ <b>${r1.toFixed(1)}</b> → you wait about <b>${w1.toFixed(0)} s</b> after you let go (was ${w0.toFixed(0)} s)` + (L > 8 ? ' <span class="note">(beyond 8 s both lines are extrapolated)</span>' : '');
+    g('r-m0').style.width = Math.min(100, w0 / 140 * 100) + '%'; g('r-t0').textContent = w0.toFixed(0) + ' s, measured';
+    g('r-m1').style.width = Math.min(100, w1 / 140 * 100) + '%'; g('r-t1').textContent = w1.toFixed(0) + ' s, estimated';
     const X = x => 30 + x / 25 * 360, Y = y => 125 - y / 140 * 110;
-    let p = ''; for (let s = 0.5; s <= 25; s += 0.5) p += (p ? 'L' : 'M') + X(s).toFixed(1) + ' ' + Y(s * rtfAt(s)).toFixed(1);
-    g('r-svg').innerHTML = `<line class="axis" x1="30" y1="125" x2="390" y2="125" stroke="var(--rule)"/><line x1="30" y1="15" x2="30" y2="125" stroke="var(--rule)"/>` +
+    const path = P => { let p = ''; for (let s = 0.5; s <= 25; s += 0.5) p += (p ? 'L' : 'M') + X(s).toFixed(1) + ' ' + Y(s * interp(P, s)).toFixed(1); return p; };
+    g('r-svg').innerHTML = `<line x1="30" y1="125" x2="390" y2="125" stroke="var(--rule)"/><line x1="30" y1="15" x2="30" y2="125" stroke="var(--rule)"/>` +
       [0, 5, 10, 15, 20, 25].map(s => `<text x="${X(s)}" y="138" text-anchor="middle">${s}s</text>`).join('') + [0, 70, 140].map(y => `<text x="26" y="${Y(y) + 4}" text-anchor="end">${y}</text>`).join('') +
-      `<path d="${p}" fill="none" stroke="var(--accent)" stroke-width="2"/><circle cx="${X(L)}" cy="${Y(w)}" r="5" fill="var(--hl)" stroke="var(--text)"/>` +
-      PTS.map(([a, b]) => `<circle cx="${X(a)}" cy="${Y(a * b)}" r="2.5" fill="var(--pos)"/>`).join('');
-    g('r-note').textContent = 'Blue dots are the README measurements; the line interpolates between them. Recordings stop at 25 s, and squeezed pauses make the effective clip shorter than the time you held the key.';
+      `<path d="${path(PTS)}" fill="none" stroke="var(--pos)" stroke-width="1.5" stroke-dasharray="4 3"/><path d="${path(EST)}" fill="none" stroke="var(--neg)" stroke-width="2"/>` +
+      `<line x1="${X(L)}" y1="${Y(w0)}" x2="${X(L)}" y2="${Y(w1)}" stroke="var(--hl)" stroke-width="2"/><circle cx="${X(L)}" cy="${Y(w1)}" r="5" fill="var(--hl)" stroke="var(--text)"/>` +
+      PTS.map(([a, b]) => `<circle cx="${X(a)}" cy="${Y(a * b)}" r="3" fill="var(--pos)"/>`).join('') + EST.map(([a, b]) => `<circle cx="${X(a)}" cy="${Y(a * b)}" r="3" fill="var(--neg)"/>`).join('') +
+      `<text x="44" y="22" style="fill:var(--pos);font-size:8.5px">● original, measured on the device</text><text x="44" y="33" style="fill:var(--neg);font-size:8.5px">● current, estimated on a PC</text>`;
+    g('r-note').textContent = 'Each line interpolates between its own dots. Recordings stop at 25 s, and squeezed pauses make the effective clip shorter than the time you held the key.';
   };
   g('r-l').addEventListener('input', draw); draw();
 });
@@ -113,8 +116,8 @@ mount('hud', f => {
     const held = (performance.now() - t0) / 1000;
     if (held < 0.4) { hud.hidden = true; state = 'idle'; setLog('held ' + held.toFixed(2) + ' s < 0.4 s → ignored, nothing recorded.'); return; }
     if (silent === true) { state = 'xcr'; }
-    state = 'xcr'; const ff = g('h-f').checked ? 5 : 1, need = Math.min(held, 25) * 5.1 / ff, ts = performance.now();
-    setLog('RTF ≈ 5 → a ' + held.toFixed(1) + ' s clip needs ~' + (held * 5.1).toFixed(0) + ' s' + (ff > 1 ? ' (shown ×5 faster)' : '') + '.');
+    state = 'xcr'; const ff = g('h-f').checked ? 5 : 1, need = Math.min(held, 25) * 3.5 / ff, ts = performance.now();
+    setLog('RTF ≈ 3.5 (estimated) → a ' + held.toFixed(1) + ' s clip needs ~' + (held * 3.5).toFixed(0) + ' s' + (ff > 1 ? ' (shown ×5 faster)' : '') + '.');
     show(1, 'Transcribing… 0s');
     timer = setInterval(() => { const e = (performance.now() - ts) / 1000; show(1, 'Transcribing… ' + Math.floor(e * ff) + 's'); if (e >= need) finish(!silentMode); }, 200);
   };
@@ -128,5 +131,154 @@ mount('hud', f => {
   g('h-sil').onclick = () => { if (state !== 'idle') return; silentMode = true; press(); setTimeout(release, 1500); };
   g('h-w').onchange = () => { typed = ''; render(); };
   render();
+});
+// ── 5. where the cycles go ──
+const CATS = [
+ {k:'Matrix multiplies', c:'var(--pos)', b:6644, n:4871, t:'Every linear layer and the convolutions: the int8 × int16 kernel. Step 1 rewrote its inner loop.'},
+ {k:'Attention', c:'color-mix(in srgb,var(--pos) 55%,var(--bg))', b:780, n:420, t:'Scores (Q·K) and the weighted sum (P·V), both int16 × int16. Step 1’s 2×2 block applied here too.'},
+ {k:'Software float', c:'var(--neg)', b:1602, n:477, t:'Library calls standing in for the missing FPU: output scaling, layer norm, tanh, group norm, WAV reading, start-up tables. Step 2.'},
+ {k:'Everything else', c:'var(--muted)', b:850, n:426, t:'Quantising activations, copying, softmax bookkeeping, the decoder loop, start-up.'},
+ {k:'Memory stalls', c:'var(--hl)', b:1410, n:1461, t:'D-cache read misses × 70 cycles. Roughly unchanged: the kernel reads the same weights, just faster.'}
+];
+mount('cycles', f => {
+  f.append($(`<div>
+   <div class="row" role="group" aria-label="Engine"><button type="button" data-e="b" aria-pressed="true">Original engine</button><button type="button" data-e="n" aria-pressed="false">Current engine</button></div>
+   <div class="stack" id="c-bar" role="list"></div><div class="stack ghost" id="c-ghost" aria-hidden="true"></div>
+   <div class="legend" id="c-leg"></div>
+   <p class="out" id="c-out"></p><div class="detail" id="c-det" aria-live="polite"></div></div>`));
+  const g = id => f.querySelector('#' + id);
+  const TB = CATS.reduce((a, c) => a + c.b, 0);
+  let e = 'b', pick = 2;
+  const draw = () => {
+    const T = CATS.reduce((a, c) => a + c[e], 0);
+    f.querySelectorAll('[data-e]').forEach(b => b.setAttribute('aria-pressed', b.dataset.e === e));
+    g('c-bar').style.width = (T / TB * 100) + '%';
+    g('c-bar').innerHTML = CATS.map((c, i) => `<button type="button" role="listitem" class="seg${i === pick ? ' on' : ''}" data-i="${i}" style="flex:${c[e]};background:${c.c}" aria-label="${c.k}: ${(c[e] / 1000).toFixed(2)} billion cycles"><span>${c[e] / T > .09 ? Math.round(c[e] / T * 100) + '%' : ''}</span></button>`).join('');
+    g('c-ghost').style.display = e === 'n' ? '' : 'none';
+    g('c-leg').innerHTML = CATS.map(c => `<span><i style="background:${c.c}"></i>${c.k}</span>`).join('');
+    const s = T / 454 * 1000;
+    g('c-out').innerHTML = `total ≈ <b>${(T / 1000).toFixed(2)}</b> billion cycles → <b>${(s / 1000).toFixed(1)} s</b> at 454 MHz for 4.8 s of speech (RTF ${(s / 1000 / 4.8).toFixed(1)})` + (e === 'n' ? ` · <span class="ok">${(TB / T).toFixed(2)}× faster</span>` : '');
+    const c = CATS[pick];
+    g('c-det').innerHTML = `<h4>${c.k}</h4><p>${c.t}</p><p class="mono">original ${(c.b / 1000).toFixed(2)} G → current ${(c.n / 1000).toFixed(2)} G cycles (${c.n < c.b ? '−' + Math.round((1 - c.n / c.b) * 100) + '%' : '+' + Math.round((c.n / c.b - 1) * 100) + '%'})</p>`;
+    g('c-bar').querySelectorAll('.seg').forEach(b => { const h = () => { pick = +b.dataset.i; draw(); b.parentNode.children[pick].focus({preventScroll: true}); }; b.onclick = h; b.onmouseenter = () => { if (pick !== +b.dataset.i) { pick = +b.dataset.i; draw(); } }; });
+  };
+  f.querySelectorAll('[data-e]').forEach(b => b.onclick = () => { e = b.dataset.e; draw(); });
+  draw();
+});
+
+// ── 6. inner loop, cycle by cycle ──
+// The compiled loop is GCC's output for the original dot_w22 (from the shipped
+// binary); the hand loop is one of the two unrolled blocks of moonstt_k22.
+const LOOPS = {
+ gcc: `ldr r3, [sp, #16]|add r1, r1, #1|cmp r3, r1|ldr r3, [sp, #4]|ldr r5, [sp, #8]|ldr r2, [r3, #4]!|ldr r6, [r0, #-4]|ldr r8, [r0], #8|str r3, [sp, #4]|ldr r3, [r5, #4]!|str r8, [sp, #12]|ldr r7, [ip, #-4]|and r8, r2, fp|str r5, [sp, #8]|and r2, fp, r2, lsr #8|ldr r5, [ip], #8|smlabb lr, r8, r7, lr|smlatt lr, r8, r7, lr|smlabb sl, r8, r6, sl|smlatt sl, r8, r6, sl|smlabb lr, r2, r5, lr|smlatt lr, r2, r5, lr|ldr r8, [sp, #12]|smlabb sl, r2, r8, sl|smlatt sl, r2, r8, sl|and r2, r3, fp|and r3, fp, r3, lsr #8|smlabb r4, r2, r7, r4|smlatt r4, r2, r7, r4|smlabb r9, r2, r6, r9|smlatt r9, r2, r6, r9|smlabb r4, r3, r5, r4|smlatt r4, r3, r5, r4|smlabb r9, r3, r8, r9|smlatt r9, r3, r8, r9|bgt (loop)`,
+ hand: `ldr r9, [r0], #4|ldr r10, [r1], #4|ldr r11, [r2], #4|ldr r12, [r2], #4|and lr, r9, r8|smlabb r4, lr, r11, r4|smlabb r6, lr, r12, r6|smlatt r4, lr, r11, r4|smlatt r6, lr, r12, r6|and lr, r10, r8|smlabb r5, lr, r11, r5|smlabb r7, lr, r12, r7|smlatt r5, lr, r11, r5|smlatt r7, lr, r12, r7|ldr r11, [r2], #4|ldr r12, [r2], #4|and lr, r8, r9, lsr #8|smlabb r4, lr, r11, r4|smlabb r6, lr, r12, r6|smlatt r4, lr, r11, r4|smlatt r6, lr, r12, r6|and lr, r8, r10, lsr #8|smlabb r5, lr, r11, r5|smlabb r7, lr, r12, r7|smlatt r5, lr, r11, r5|smlatt r7, lr, r12, r7|cmp + bne (shared, 2 blocks)`
+};
+// ARM926EJ-S model: one issue per cycle; a load or SMLAxy result is ready 2 cycles
+// after issue (so using it next costs 1 stall); writeback and ALU results are
+// ready next cycle; a taken branch costs 2 extra cycles.
+const simLoop = src => {
+  const rows = src.split('|'), ready = {}, from = {}, out = [];
+  let cyc = 0;
+  rows.forEach((t, i) => {
+    const op = t.split(' ')[0], regs = (t.match(/\b(r\d+|sp|ip|lr|sl|fp)\b/g) || []);
+    let d = [], s = [], lat = 1, extra = 0;
+    if (t.startsWith('cmp +')) { extra = 1; }
+    else if (op === 'ldr') { d = [regs[0]]; s = [regs[1]]; lat = 2; }
+    else if (op === 'str') { s = regs.slice(); }
+    else if (op.startsWith('sml')) { d = [regs[0]]; s = regs.slice(1); lat = 2; }
+    else if (op === 'cmp') { d = ['cpsr']; s = regs; }
+    else if (op === 'bgt') { s = ['cpsr']; extra = 2; }
+    else { d = [regs[0]]; s = regs.slice(1); }
+    let start = cyc, why = null;
+    s.forEach(r => { if (ready[r] > start) { start = ready[r]; why = r; } });
+    const stall = start - cyc;
+    out.push({t, i, start, stall, why, src: why ? from[why] : null, len: 1 + extra});
+    d.forEach(r => { ready[r] = start + lat; from[r] = i; });
+    if (/\]!|\], #/.test(t)) { const b = t.match(/\[(\w+)/)[1]; ready[b] = start + 1; from[b] = i; }
+    cyc = start + 1 + extra;
+  });
+  return {rows: out, total: cyc};
+};
+mount('pipeline', f => {
+  f.append($(`<div>
+   <div class="row" role="group" aria-label="Loop"><button type="button" data-l="gcc" aria-pressed="true">Compiler’s loop</button><button type="button" data-l="hand" aria-pressed="false">Hand-written loop</button></div>
+   <p class="out" id="p-out"></p>
+   <div class="tl-wrap"><svg class="tl" id="p-svg" role="img"></svg></div>
+   <div class="detail" id="p-det" aria-live="polite"></div></div>`));
+  const g = id => f.querySelector('#' + id);
+  let L = 'gcc', pick = -1;
+  const draw = () => {
+    const {rows, total} = simLoop(LOOPS[L]);
+    const stalls = rows.reduce((a, r) => a + r.stall, 0), macs = 16;
+    f.querySelectorAll('[data-l]').forEach(b => b.setAttribute('aria-pressed', b.dataset.l === L));
+    const nl = rows.filter(r => /^(ldr|str)/.test(r.t)).length, ns = rows.filter(r => r.t.startsWith('str') || /\[sp/.test(r.t)).length;
+    g('p-out').innerHTML = `${rows.length} rows · <b>${total}</b> cycles for ${macs} multiply-accumulates = <b>${(total / macs).toFixed(2)}</b> cycles each · <span class="${stalls ? 'bad' : 'ok'}">${stalls} stall cycles</span> · ${ns} stack loads/stores`;
+    const LW = 210, CW = 9, RH = 13, W = LW + 50 * CW + 10, H = rows.length * RH + 22;
+    const svg = g('p-svg'); svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.style.minWidth = W * .85 + 'px';
+    svg.setAttribute('aria-label', `${L === 'gcc' ? 'Compiled' : 'Hand-written'} loop: ${total} cycles, ${stalls} stalls`);
+    let h = '';
+    for (let c = 0; c <= 50; c += 10) h += `<line x1="${LW + c * CW}" y1="14" x2="${LW + c * CW}" y2="${H}" stroke="var(--rule)"/><text x="${LW + c * CW}" y="10" text-anchor="middle">${c}</text>`;
+    rows.forEach((r, j) => {
+      const y = 16 + j * RH, on = j === pick, src = pick >= 0 && rows[pick].src === j;
+      h += `<g class="tl-row${on ? ' on' : ''}${src ? ' src' : ''}" data-j="${j}"><rect class="hit" x="0" y="${y - 1}" width="${W}" height="${RH}"/>` +
+        `<text class="ins" x="4" y="${y + 9}">${r.t.length > 32 ? r.t.slice(0, 31) + '…' : r.t}</text>`;
+      for (let k = 0; k < r.stall; k++) h += `<rect x="${LW + (r.start - r.stall + k) * CW + 1}" y="${y + 1}" width="${CW - 2}" height="${RH - 3}" fill="var(--neg)" rx="1.5"/>`;
+      h += `<rect x="${LW + r.start * CW + 1}" y="${y + 1}" width="${r.len * CW - 2}" height="${RH - 3}" fill="${/^sml/.test(r.t) ? 'var(--pos)' : /^(ldr|str)/.test(r.t) ? 'var(--muted)' : 'color-mix(in srgb,var(--muted) 55%,var(--bg))'}" rx="1.5"/></g>`;
+    });
+    svg.innerHTML = h;
+    const r = rows[pick];
+    g('p-det').innerHTML = !r ? '<p>Blue: multiply-accumulate. Dark grey: load or store. Light grey: other. Hover or tap a row.</p>' :
+      `<h4>${r.t}</h4><p>` + (r.stall ? `Waits <b>${r.stall}</b> cycle${r.stall > 1 ? 's' : ''} for <code>${r.why}</code>, produced by row ${r.src + 1} (<code>${rows[r.src].t}</code>) one instruction earlier: a load or multiply result is not ready for the very next instruction.` : 'No stall: everything it reads is ready.') +
+      (r.len > 1 ? ` ${r.t.startsWith('cmp +') ? 'The compare and the taken branch back cost 4 cycles per pass of the loop, and each pass does two blocks: 2 per block.' : 'A taken branch costs 2 extra cycles.'}` : '') +
+      (/\[sp/.test(r.t) ? ' This touches the stack: the compiler ran out of registers and keeps a pointer in memory.' : '') + '</p>';
+    svg.querySelectorAll('.tl-row').forEach(n => { n.onmouseenter = n.onclick = () => { if (pick !== +n.dataset.j) { pick = +n.dataset.j; draw(); } }; });
+  };
+  f.querySelectorAll('[data-l]').forEach(b => b.onclick = () => { L = b.dataset.l; pick = -1; draw(); });
+  draw();
+});
+
+// ── 7. a spiky signal, one scale vs two passes ──
+mount('spiky', f => {
+  // deterministic synthetic stand-in: half-normal bulk (median ~0.09), small negatives, ~1% spikes
+  let seed = 7; const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+  const N = 4096, base = [], spike = [];
+  for (let i = 0; i < N; i++) { const v = Math.abs(gauss()) * 0.135; base.push(rnd() < .2 ? -Math.min(v, .17) : v); spike.push(i > 60 && rnd() < .01 ? .15 + .85 * rnd() : 0); }
+  spike[2000] = 1; spike[30] = .35;
+  f.append($(`<div>
+   <div class="row"><span class="lab">Largest spike</span><input type="range" id="s-m" min="0" max="7" step="0.05" value="6.75" aria-label="Largest spike, log2"><output id="s-mv"></output></div>
+   <div class="row" role="group" aria-label="Quantisation"><button type="button" data-q="1" aria-pressed="true">One global scale</button><button type="button" data-q="2" aria-pressed="false">Two passes</button></div>
+   <svg class="chart" viewBox="0 0 560 140" role="img" aria-label="First 48 values and their quantised versions"><g id="s-svg"></g></svg>
+   <p class="out" id="s-out"></p></div>`));
+  const g = id => f.querySelector('#' + id);
+  let mode = 1;
+  const draw = () => {
+    const M = Math.pow(2, +g('s-m').value);
+    const x = base.map((v, i) => spike[i] ? spike[i] * M : v);
+    const mx = Math.max(...x.map(Math.abs)), st = Math.pow(2, Math.ceil(Math.log2(mx / 2047)));
+    const q1 = v => Math.max(-2047, Math.min(2047, Math.round(v / st))) * st;
+    const q = x.map(v => { const h = q1(v); return mode === 1 ? h : h + Math.round((v - h) / (st / 2048)) * (st / 2048); });
+    const snr = (idx) => { let a = 0, b = 0; idx.forEach(i => { a += x[i] * x[i]; b += (x[i] - q[i]) ** 2; }); return b ? 10 * Math.log10(a / b) : Infinity; };
+    const all = x.map((_, i) => i), small = all.filter(i => !spike[i]);
+    const coarse = small.filter(i => Math.abs(Math.round(x[i] / st)) <= 1).length / small.length;
+    const fmt = v => v === Infinity || v > 99 ? '> 99' : v.toFixed(1);
+    g('s-mv').textContent = mx.toFixed(mx < 10 ? 2 : 0);
+    f.querySelectorAll('[data-q]').forEach(b => b.setAttribute('aria-pressed', +b.dataset.q === mode));
+    const top = .5, X = i => 34 + i * 10.8, Y = v => 72 - Math.max(-top, Math.min(top, v)) / top * 58;
+    let h = `<line x1="32" y1="${Y(0)}" x2="556" y2="${Y(0)}" stroke="var(--rule)"/><text x="24" y="${Y(top) + 4}" text-anchor="end">${top}</text><text x="24" y="${Y(-top) + 4}" text-anchor="end">−${top}</text><text x="24" y="${Y(0) + 4}" text-anchor="end">0</text>`;
+    if (st <= top) for (let k = st; k <= top; k += st) if (top / st <= 40) h += `<line x1="32" y1="${Y(k)}" x2="556" y2="${Y(k)}" stroke="var(--rule)" stroke-dasharray="1 3"/><line x1="32" y1="${Y(-k)}" x2="556" y2="${Y(-k)}" stroke="var(--rule)" stroke-dasharray="1 3"/>`;
+    for (let i = 0; i < 48; i++) {
+      const cl = Math.abs(x[i]) > top;
+      h += `<rect x="${X(i)}" y="${Math.min(Y(0), Y(x[i]))}" width="4.5" height="${Math.abs(Y(x[i]) - Y(0))}" fill="var(--muted)" opacity=".55"/>` +
+        `<rect x="${X(i) + 4.5}" y="${Math.min(Y(0), Y(q[i]))}" width="4.5" height="${Math.max(.8, Math.abs(Y(q[i]) - Y(0)))}" fill="var(--neg)"/>` + (cl ? `<text x="${X(i) + 4.5}" y="10" text-anchor="middle" fill="var(--neg)">↑${x[i].toFixed(0)}</text>` : '');
+    }
+    g('s-svg').innerHTML = h;
+    g('s-out').innerHTML = `step = 2<sup>${Math.log2(st)}</sup> = ${st < .01 ? st.toExponential(1) : st.toFixed(st < .1 ? 4 : 2)}${mode === 2 ? `, residual step = 2<sup>${Math.log2(st) - 11}</sup>` : ''}<br>` +
+      `SNR, all values: <b>${fmt(snr(all))} dB</b> · SNR, the non-spike values: <b class="${snr(small) < 25 ? 'bad' : 'ok'}">${fmt(snr(small))} dB</b><br>` +
+      `non-spike values within one coarse step of zero: <b class="${coarse > .5 && mode === 1 ? "bad" : ""}">${(coarse * 100).toFixed(0)}%</b>` + (mode === 2 ? ' <span class="note">(the residual pass recovers them)</span>' : '');
+  };
+  g('s-m').addEventListener('input', draw);
+  f.querySelectorAll('[data-q]').forEach(b => b.onclick = () => { mode = +b.dataset.q; draw(); });
+  draw();
 });
 })();
