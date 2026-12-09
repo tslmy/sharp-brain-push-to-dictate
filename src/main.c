@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "moonstt.h"
@@ -61,39 +62,50 @@ static int16_t *load_wav(FILE *f, int *n_out)
 	pcm = (int16_t *)data;
 	n = dlen / (2 * ch);
 	/* The codec carries the mono mic in one I2S slot: use the louder channel
-	 * rather than averaging, which would halve the level. */
+	 * rather than averaging, which would halve the level.  Integer sums only:
+	 * the target has no FPU, and double arithmetic per sample cost ~0.2 s per
+	 * second of 44.1 kHz stereo audio. */
 	chsel = 0;
 	if (ch > 1) {
-		double best = -1;
+		int64_t best = -1;
 		int c;
 		for (c = 0; c < ch; c++) {
-			double e = 0;
-			for (i = 0; i < n; i++)
-				e += (double)pcm[i * ch + c] * pcm[i * ch + c];
+			int64_t e = 0;
+			for (i = 0; i < n; i++) {
+				int32_t v = pcm[i * ch + c];
+				e += v * v;
+			}
 			if (e > best)
 				best = e, chsel = c;
 		}
 	}
-	/* box-filter resample to 16 kHz */
-	nout = (long)((double)n * 16000 / rate);
+	/* box-filter resample to 16 kHz.  Time is counted in units of
+	 * 1/(16000*rate) s: input sample k spans [16000k, 16000(k+1)), output i
+	 * spans [rate*i, rate*(i+1)); each input is weighted by its overlap. */
+	nout = (long)((int64_t)n * 16000 / rate);
 	mono = malloc((nout + 1) * 2);
-	for (i = 0; i < nout; i++) {
-		double a = (double)i * rate / 16000, b = (double)(i + 1) * rate / 16000;
-		long s = (long)a, e = (long)b, k;
-		double acc = 0, wsum = 0;
-		if (e >= n)
-			e = n - 1;
-		for (k = s; k <= e; k++) {
-			double wk = 1.0, lo = k > a ? k : a, hi = k + 1 < b ? k + 1 : b;
-			double v;
-			wk = hi - lo;
-			if (wk <= 0)
-				continue;
-			v = pcm[k * ch + chsel];
-			acc += wk * v;
-			wsum += wk;
+	if (rate == 16000) {
+		for (i = 0; i < nout; i++)
+			mono[i] = pcm[i * ch + chsel];
+	} else {
+		for (i = 0; i < nout; i++) {
+			int64_t a = (int64_t)i * rate, b = a + rate, acc = 0, wsum = 0;
+			long s = (long)(a / 16000), e = (long)(b / 16000), k;
+			if (e >= n)
+				e = n - 1;
+			for (k = s; k <= e; k++) {
+				int64_t lo = (int64_t)k * 16000, hi = lo + 16000;
+				if (lo < a)
+					lo = a;
+				if (hi > b)
+					hi = b;
+				if (hi <= lo)
+					continue;
+				acc += (hi - lo) * pcm[k * ch + chsel];
+				wsum += hi - lo;
+			}
+			mono[i] = wsum > 0 ? (int16_t)(acc / wsum) : 0;
 		}
-		mono[i] = wsum > 0 ? (int16_t)(acc / wsum) : 0;
 	}
 	free(data);
 	*n_out = (int)nout;
@@ -111,10 +123,12 @@ static void trim_silence(int16_t *pcm, int *np)
 	rms = malloc(nf * sizeof *rms);
 	srt = malloc(nf * sizeof *srt);
 	for (f = 0; f < nf; f++) {
-		double e = 0;
-		for (i = 0; i < F; i++)
-			e += (double)pcm[f * F + i] * pcm[f * F + i];
-		rms[f] = srt[f] = sqrt(e / F);
+		int64_t e = 0;
+		for (i = 0; i < F; i++) {
+			int32_t v = pcm[f * F + i];
+			e += v * v;
+		}
+		rms[f] = srt[f] = sqrt((double)e / F);
 	}
 	for (i = 1; i < nf; i++) { /* insertion sort: nf is small */
 		double v = srt[i];

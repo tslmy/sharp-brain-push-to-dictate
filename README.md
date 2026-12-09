@@ -14,8 +14,10 @@ on the device (i.MX28, ARM926EJ-S, no FPU/NEON, 128 MB RAM) with
 
 Interactive explainer: <https://tslmy.github.io/sharp-brain-push-to-dictate/> (GitHub Pages, from `docs/`).
 
-Speed is the catch: about **5x real time** (a 5 s sentence takes ~25 s). It is
-for note-taking, not live captions.
+Speed is the catch: about **5x real time** as last measured on the device (a 5 s
+sentence takes ~25 s); the engine changes of December 2026 are estimated to bring
+that to about **3.5x** (see [Performance](#performance-pw-sh3)). It is for
+note-taking, not live captions.
 
 ## Requirements
 
@@ -119,18 +121,38 @@ rebuilt `.dtb` next to the kernel and set `fdt_file=` (keep a copy of the old on
 | 4-6 s | ~5.0-5.3 |
 | 8 s, with pauses squeezed | ~5.5 |
 
-The engine matches the Hugging Face float reference token-for-token on most test
-clips (one near-tie word can differ). Per-stage timings: `moonstt -v`.
+These are device measurements of the earlier engine. The current engine has not
+been timed on a device yet; `tools/perf/` estimates it from a PC (ARM926 pipeline
+model over a QEMU trace, plus simulated cache misses, calibrated to the table
+above):
+
+| Clip | Earlier engine (estimate) | Current engine (estimate) |
+|---|---|---|
+| 1.1 s | RTF 5.2 | RTF 3.3 |
+| 2.9 s | RTF 5.2 | RTF 3.6 |
+| 4.8 s | RTF 5.2 | RTF 3.5 |
+| 6.6 s | RTF 5.5 | RTF 3.8 |
+
+On 8 real speech clips the word error rate is the float model's (5.1%; the
+earlier engine had 8.8%), and the encoder output is ~31 dB from the float
+model's (earlier: ~17 dB). Per-stage timings: `moonstt -v`.
 
 ## How it works
 
 - Weights: int8 per output row, offset-binary, packed so `x & 0x00ff00ff` feeds
   ARMv5TE `SMLABB/SMLATT` directly (`tools/convert.py`).
 - Activations: int16, dynamic power-of-two scale; attention scores and `P*V` are
-  integer; GELU / tanh / exp are table lookups. Layer norm, rotary and residuals
-  are still soft-float.
-- Matrix kernels do 2 weight rows x 2 frames per pass (~230 MMAC/s in cache,
-  ~140 on real data). K-chunked tiling keeps the 16 KB data cache hot.
+  integer; GELU / tanh / exp are table lookups. Layer norm (fused with the
+  activation quantisation), group norm and the scaling of matrix outputs are
+  integer too; rotary and residual adds are still soft-float.
+- Matrix kernels are hand-scheduled ARMv5TE assembly: 2 weight rows x 2 frames
+  per pass with the two frames' activations interleaved, all in registers, and
+  independent accumulators interleaved so no `SMLAxy` waits for the previous
+  one (~1.75 cycles per multiply-accumulate in cache by the pipeline model; the
+  compiled C loop was ~2.9). K-chunked tiling keeps the 16 KB data cache hot.
+- The conv3 input (spiky GELU outputs, ~0.1 to >100 in one utterance) is
+  quantised in two passes, a coarse 11-bit part plus the residual, so small
+  values are not lost to one global scale.
 - Output vocabulary is limited to ASCII tokens.
 - `pld` prefetch and `ldm` bursts were measured and are *slower* on the ARM926.
 
@@ -151,6 +173,7 @@ clips (one near-tie word can differ). Per-stage timings: `moonstt -v`.
 ```sh
 make host test          # needs reference transcripts: see tests/README.md
 tools/build-model.sh    # re-download and re-convert the weights
+tools/perf/             # estimate ARM926 speed from a PC (see its README)
 ```
 
 Layout: `src/` (engine + daemon), `tools/` (model conversion), `init/` (SysV,
