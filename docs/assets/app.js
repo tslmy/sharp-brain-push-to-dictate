@@ -15,11 +15,47 @@ const STAGES = [
  {n:'Typed text', s:'uinput or TIOCSTI', t:'The daemon reads the transcript, adds a trailing space, and injects it as key presses. If nothing was recognised, the HUD says “Nothing heard” for about a second.'}
 ];
 mount('pipe', f => {
-  const row = $('<div class="pipe" role="group" aria-label="Pipeline stages"></div>');
+  const C = 140, ICON = [
+    // 0 microphone
+    `<g class="pp-arcs" fill="none" stroke="var(--muted)" stroke-width="2"><path d="M40 42 a24 24 0 0 0 0 36"/><path d="M30 34 a36 36 0 0 0 0 52"/><path d="M100 42 a24 24 0 0 1 0 36"/><path d="M110 34 a36 36 0 0 1 0 52"/></g>
+     <rect x="58" y="28" width="24" height="48" rx="12" fill="var(--accent)"/><path d="M48 62 a22 22 0 0 0 44 0" fill="none" stroke="var(--text)" stroke-width="2.5"/><path d="M70 84 v16 M56 102 h28" stroke="var(--text)" stroke-width="2.5"/>`,
+    // 1 trim and squeeze
+    (() => { let p = '', x = 12; const amp = i => (i > 20 && i < 46) || (i > 70 && i < 100) ? 6 + 18 * Math.abs(Math.sin(i * 1.7)) * Math.abs(Math.sin(i * .31)) : 1.2;
+      for (let i = 0; i <= 116; i++) p += (i ? 'L' : 'M') + (x + i) + ' ' + (64 + (i % 2 ? -1 : 1) * amp(i)).toFixed(1);
+      return `<rect x="12" y="34" width="20" height="60" fill="var(--muted)" opacity=".18"/><rect x="59" y="34" width="22" height="60" fill="var(--muted)" opacity=".18"/><rect x="113" y="34" width="16" height="60" fill="var(--muted)" opacity=".18"/>
+       <path d="${p}" fill="none" stroke="var(--pos)" stroke-width="1.4"/><text x="22" y="108" text-anchor="middle" class="pp-s">cut</text><text x="70" y="108" text-anchor="middle" class="pp-s">squeeze</text><text x="121" y="108" text-anchor="middle" class="pp-s">cut</text>`; })(),
+    // 2 conv front end
+    (() => { let p = ''; for (let i = 0; i <= 116; i++) p += (i ? 'L' : 'M') + (12 + i) + ' ' + (98 + 9 * Math.sin(i * .9) * Math.sin(i * .13)).toFixed(1);
+      let g = ''; for (let c = 0; c < 7; c++) for (let r = 0; r < 4; r++) g += `<rect x="${26 + c * 13}" y="${18 + r * 9}" width="11" height="7" rx="1.5" fill="var(--pos)" opacity="${.35 + .5 * Math.abs(Math.sin(c * 2.1 + r))}"/>`;
+      return `<path d="${p}" fill="none" stroke="var(--pos)" stroke-width="1.4"/>${g}<g class="pp-win"><rect x="12" y="84" width="22" height="28" fill="none" stroke="var(--accent)" stroke-width="2" rx="2"/><path d="M23 82 V60" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#pp-ah)"/></g><text x="70" y="64" text-anchor="middle" class="pp-s">frames × 288</text>`; })(),
+    // 3 encoder
+    [...Array(6)].map((_, k) => `<rect x="${26 + k * 3}" y="${76 - k * 10}" width="82" height="16" rx="4" fill="color-mix(in srgb,var(--pos) ${30 + k * 10}%,var(--bg))" stroke="var(--text)" stroke-width="1"/>`).join('') + `<text x="70" y="114" text-anchor="middle" class="pp-s">attention + MLP, ×6</text>`,
+    // 4 decoder
+    [...Array(6)].map((_, k) => `<rect x="${14 + k * 2}" y="${86 - k * 10}" width="60" height="14" rx="4" fill="color-mix(in srgb,var(--hl) ${30 + k * 10}%,var(--bg))" stroke="var(--text)" stroke-width="1"/>`).join('') +
+      ['Turn', 'left', 'at', '…'].map((t, k) => `<g class="pp-tok" style="animation-delay:${k * .5}s"><rect x="88" y="${22 + k * 21}" width="40" height="17" rx="8" fill="var(--bg)" stroke="var(--accent)"/><text x="108" y="${34 + k * 21}" text-anchor="middle" class="pp-t">${t}</text></g>`).join(''),
+    // 5 ascii vocabulary
+    `<path d="M18 46 H122 L90 82 V102 H50 V82 Z" fill="color-mix(in srgb,var(--muted) 18%,var(--bg))" stroke="var(--text)" stroke-width="1.5"/>
+     <text x="70" y="62" text-anchor="middle" class="pp-t">32,000</text><text x="70" y="97" text-anchor="middle" class="pp-t">ASCII</text><text x="70" y="114" text-anchor="middle" class="pp-s">only these are scored</text>
+     <text x="30" y="40" class="pp-s">日本</text><text x="96" y="40" class="pp-s">é ü</text>`,
+    // 6 keyboard
+    (() => { let k = ''; for (let r = 0; r < 3; r++) for (let c = 0; c < 9; c++) k += `<rect x="${18 + c * 11.6 + r * 3}" y="${66 + r * 11}" width="9" height="8" rx="1.5" fill="var(--muted)" opacity=".45"/>`;
+      return `<rect x="12" y="24" width="116" height="26" rx="4" fill="var(--bg)" stroke="var(--text)"/><text x="18" y="41" class="pp-t">Turn left at </text><rect class="pp-caret" x="106" y="30" width="2" height="14" fill="var(--text)"/>
+       <rect x="12" y="60" width="116" height="42" rx="5" fill="none" stroke="var(--text)"/>${k}<rect x="44" y="99" width="50" height="0" />`; })()
+  ];
+  const wrap = $(`<div class="pp-wrap"><svg class="pp" viewBox="0 0 ${C * 7} 196" role="group" aria-label="Pipeline stages, click one">
+    <defs><marker id="pp-ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="var(--accent)"/></marker>
+    <marker id="pp-ah2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="var(--muted)"/></marker></defs>
+    ${STAGES.map((s, i) => `<g class="pp-st" data-i="${i}" tabindex="0" role="button" aria-label="${i + 1}. ${s.n.replace('&amp;', 'and')}" transform="translate(${i * C} 0)">
+      <rect class="pp-bg" x="4" y="4" width="${C - 8}" height="188" rx="10"/>
+      <text x="14" y="22" class="pp-n">${i + 1}</text>${ICON[i]}
+      <text x="${C / 2}" y="152" text-anchor="middle" class="pp-name">${s.n}</text><text x="${C / 2}" y="170" text-anchor="middle" class="pp-s">${s.s}</text></g>` +
+      (i < 6 ? `<path d="M${i * C + C - 6} 70 h10" stroke="var(--muted)" stroke-width="2" marker-end="url(#pp-ah2)"/>` : '')).join('')}
+  </svg></div>`);
   const det = $('<div class="detail" aria-live="polite"></div>');
-  const sel = i => { [...row.children].forEach((b, j) => b.setAttribute('aria-pressed', j === i)); det.innerHTML = '<h4>' + (i + 1) + '. ' + STAGES[i].n + '</h4><p>' + STAGES[i].t + '</p>'; };
-  STAGES.forEach((s, i) => { const b = $('<button type="button">' + s.n + '<small>' + s.s + '</small></button>'); b.onclick = () => sel(i); b.onmouseenter = () => sel(i); row.append(b); });
-  f.append(row, det); sel(0);
+  const gs = [...wrap.querySelectorAll('.pp-st')];
+  const sel = i => { gs.forEach((g, j) => { g.classList.toggle('on', j === i); g.setAttribute('aria-pressed', j === i); }); det.innerHTML = '<h4>' + (i + 1) + '. ' + STAGES[i].n + '</h4><p>' + STAGES[i].t + '</p>'; };
+  gs.forEach((g, i) => { g.onclick = () => sel(i); g.onmouseenter = () => sel(i); g.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sel(i); } }; });
+  f.append(wrap, det); sel(0);
 });
 
 // ── 2. quantisation ──
@@ -293,45 +329,52 @@ mount('spiky', f => {
 mount('masks', f => {
   const W = [-17, 42, 5, -90], A = [3, -2, 4, 1], P = W.map(w => w + 128);
   const COL = ['var(--pos)', 'var(--neg)', 'var(--hl)', 'var(--ok)'];
-  // memory byte order, low to high: 1st, 3rd, 2nd, 4th weight
-  const MEM = [0, 2, 1, 3];
+  // weight k sits in memory byte MEMB[k]: bytes low→high hold weights 1, 3, 2, 4
+  const MEMB = [0, 2, 1, 3];
+  const BW = 78, GAP = 8, X0 = 128, ROW = {mem: 8, reg: 82, gone: 118, mask: 156}, slotX = s => X0 + s * (BW + GAP);
+  // slot 0 is the most significant byte (drawn on the left, like a written number)
+  const at = (row, slot, st) => ({row, slot, st: st || 'on'});
+  const memPos = k => at('mem', 3 - MEMB[k]);
+  const regPos = k => at('reg', 3 - MEMB[k]);
   const S = [
-    {t: 'Memory holds four weights, each with 128 added, packed into one 32-bit word in the order 1st, 3rd, 2nd, 4th.'},
-    {t: 'One load (<code>LDR</code>) copies the whole word into a register. Four weights for one memory access.', reg: 'raw'},
-    {t: 'AND it with the mask <code>0x00ff00ff</code>. Where the mask has <code>ff</code> the byte stays; where it has <code>00</code> the byte is blanked. So the 3rd and 4th weights disappear, leaving gaps between the other two.', reg: 'raw', mask: 1},
-    {t: 'What is left reads as two 16-bit halves: the bottom half holds the 1st weight, the top half the 2nd. Exactly what the multiplier wants.', reg: 'lo', lanes: 1},
-    {t: '<code>SMLABB</code>: multiply the two bottom halves, weight × activation, and add the product to the accumulator.', reg: 'lo', lanes: 1, act: 0, mac: [0]},
-    {t: '<code>SMLATT</code>: the same with the two top halves.', reg: 'lo', lanes: 1, act: 0, mac: [0, 1]},
-    {t: 'Now shift the original word right by one byte, and mask again. The 3rd and 4th weights drop into the two halves.', reg: 'hi', lanes: 1, mac: [0, 1], shift: 1},
-    {t: '<code>SMLABB</code> and <code>SMLATT</code> again, with the next two activations. Four weights used, one load.', reg: 'hi', lanes: 1, act: 1, mac: [0, 1, 2, 3]},
-    {t: 'Last, take back the extra 128s once: subtract 128 × (sum of the activations). The total is now the true answer.', mac: [0, 1, 2, 3], fix: 1}
+    {t: 'Memory holds four weights, each with 128 added, packed into one 32-bit word in the byte order 1st, 3rd, 2nd, 4th (lowest byte on the right).', pos: k => memPos(k)},
+    {t: 'One load (<code>LDR</code>) copies the whole word into a register. Four weights, one memory access.', pos: k => regPos(k)},
+    {t: 'AND with the mask <code>0x00ff00ff</code>: where the mask byte is <code>ff</code> the weight byte stays, where it is <code>00</code> the byte is cleared. The 3rd and 4th weights drop out.', mask: 1, pos: k => k >= 2 ? at('gone', 3 - MEMB[k], 'gone') : regPos(k)},
+    {t: 'What is left reads as two 16-bit halves: the 2nd weight in the top half, the 1st in the bottom half, each padded with a zero byte. Exactly what <code>SMLAxy</code> reads.', lanes: 1, zero: [0, 2], pos: k => k >= 2 ? at('gone', 3 - MEMB[k], 'gone') : regPos(k)},
+    {t: '<code>SMLABB</code>: bottom half × bottom half (1st weight × 1st activation), added to the accumulator.', lanes: 1, zero: [0, 2], act: 0, hl: [0], mac: [0], pos: k => k >= 2 ? at('gone', 3 - MEMB[k], 'gone') : regPos(k)},
+    {t: '<code>SMLATT</code>: top half × top half (2nd weight × 2nd activation).', lanes: 1, zero: [0, 2], act: 0, hl: [1], mac: [0, 1], pos: k => k >= 2 ? at('gone', 3 - MEMB[k], 'gone') : regPos(k)},
+    {t: 'Back to the original word, shifted right by 8 bits (<code>lsr #8</code>): every byte slides one place to the right, and the lowest one, the 1st weight, falls off the end.', mac: [0, 1], pos: k => k === 0 ? at('reg', 4, 'off') : at('reg', 3 - MEMB[k] + 1)},
+    {t: 'Mask again. This time the 2nd weight is cleared, and the 4th and 3rd weights sit in the top and bottom halves.', lanes: 1, mask: 1, zero: [0, 2], mac: [0, 1], pos: k => k === 0 ? at('reg', 4, 'off') : k === 1 ? at('gone', 2, 'gone') : at('reg', 3 - MEMB[k] + 1)},
+    {t: '<code>SMLABB</code> and <code>SMLATT</code> again, with the next two activations. Four weights used, one load.', lanes: 1, zero: [0, 2], act: 1, hl: [2, 3], mac: [0, 1, 2, 3], pos: k => k === 0 ? at('reg', 4, 'off') : k === 1 ? at('gone', 2, 'gone') : at('reg', 3 - MEMB[k] + 1)},
+    {t: 'Last, take back the extra 128s once: subtract 128 × (sum of the activations). The accumulator now holds the true dot product.', mac: [0, 1, 2, 3], fix: 1, pos: k => k === 0 ? at('reg', 4, 'off') : k === 1 ? at('gone', 2, 'gone') : at('reg', 3 - MEMB[k] + 1, 'dim')}
   ];
   f.append($(`<div class="mk">
    <div class="row" role="group" aria-label="Animation controls"><button type="button" id="m-play">▶ Play</button><button type="button" id="m-prev" aria-label="Previous step">‹ Back</button><button type="button" id="m-next" aria-label="Next step">Next ›</button><span class="note" id="m-n"></span></div>
-   <div class="mk-row"><span class="lab">Memory</span><div class="bytes" id="m-mem"></div></div>
-   <div class="mk-row"><span class="lab">Mask</span><div class="bytes" id="m-mask"></div></div>
-   <div class="mk-row"><span class="lab">Weight register</span><div class="bytes" id="m-reg"></div></div>
+   <div class="mk-wrap"><div class="mk-stage" id="m-st">
+     <span class="mk-lab" style="top:${ROW.mem + 12}px">Memory</span><span class="mk-lab" style="top:${ROW.reg + 12}px">Register</span><span class="mk-lab" style="top:${ROW.mask + 12}px" id="m-ml">Mask</span>
+     ${[0, 1, 2, 3].map(s => `<div class="mk-slot" style="left:${slotX(s)}px;top:${ROW.mem}px"></div><div class="mk-slot" style="left:${slotX(s)}px;top:${ROW.reg}px"></div>`).join('')}
+     ${[0, 1, 2, 3].map(s => `<div class="byte mk-zero" data-s="${s}" style="left:${slotX(s)}px;top:${ROW.reg}px;--c:transparent"><b>00</b><small>zero</small></div>`).join('')}
+     ${['00', 'ff', '00', 'ff'].map((x, s) => `<div class="byte maskb mk-mask${x === 'ff' ? ' keep' : ''}" style="left:${slotX(s)}px;top:${ROW.mask}px"><b>${x}</b><small>${x === 'ff' ? 'keep' : 'clear'}</small></div>`).join('')}
+     <div class="mk-lane" style="left:${slotX(0) - 3}px;top:${ROW.reg + 52}px;width:${2 * BW + GAP + 6}px">top half</div><div class="mk-lane" style="left:${slotX(2) - 3}px;top:${ROW.reg + 52}px;width:${2 * BW + GAP + 6}px">bottom half</div>
+     ${W.map((_, k) => `<div class="byte mk-ghost" style="left:${slotX(3 - MEMB[k])}px;top:${ROW.mem}px;--c:${COL[k]}"><b>weight ${k + 1}</b><small>0x${hex(P[k], 2)} (${P[k]})</small></div>`).join('')}
+     ${W.map((_, k) => `<div class="byte mk-w" data-k="${k}" style="--c:${COL[k]}"><b>weight ${k + 1}</b><small>0x${hex(P[k], 2)} (${P[k]})</small></div>`).join('')}
+   </div></div>
    <div class="mk-row"><span class="lab">Activations</span><div class="bytes" id="m-act"></div></div>
    <div class="mk-row"><span class="lab">Accumulator</span><div class="mk-tot" id="m-tot"></div></div>
    <div class="detail" aria-live="polite"><p id="m-t"></p></div></div>`));
   const g = id => f.querySelector('#' + id);
+  const blocks = [...f.querySelectorAll('.mk-w')], zeros = [...f.querySelectorAll('.mk-zero')], masks = [...f.querySelectorAll('.mk-mask')], lanes = [...f.querySelectorAll('.mk-lane')];
   let i = 0, timer = 0;
-  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const byte = (w, cls, txt) => `<div class="byte ${cls || ''}" style="--c:${w === null ? 'transparent' : COL[w]}"><b>${txt !== undefined ? txt : w === null ? '00' : 'weight ' + (w + 1)}</b><small>${w === null ? 'blank' : P[w] + ' = 0x' + hex(P[w], 2)}</small></div>`;
   const draw = () => {
     const st = S[i];
     g('m-n').textContent = `step ${i + 1} of ${S.length}`;
-    // displayed high byte first, like a written number
-    g('m-mem').innerHTML = [3, 2, 1, 0].map(b => byte(MEM[b], st.reg ? 'dim' : 'pop')).join('');
-    g('m-mask').innerHTML = st.mask || st.shift ? ['00', 'ff', '00', 'ff'].map(x => `<div class="byte maskb ${x === 'ff' ? 'keep' : ''} pop"><b>${x}</b><small>${x === 'ff' ? 'keep' : 'blank'}</small></div>`).join('') : '';
-    let reg = '';
-    if (st.reg === 'raw') reg = [3, 2, 1, 0].map(b => byte(MEM[b], st.mask && (b === 1 || b === 3) ? 'gone' : 'pop')).join('');
-    if (st.reg === 'lo') reg = `<div class="lane pop">${byte(null)}${byte(1)}<span>top half</span></div><div class="lane pop">${byte(null)}${byte(0)}<span>bottom half</span></div>`;
-    if (st.reg === 'hi') reg = `<div class="lane pop">${byte(null)}${byte(3)}<span>top half</span></div><div class="lane pop">${byte(null)}${byte(2)}<span>bottom half</span></div>`;
-    g('m-reg').innerHTML = reg;
-    g('m-act').innerHTML = st.act === undefined ? '' : (() => { const k = st.act * 2; return `<div class="lane pop"><div class="byte actb"><b>${A[k + 1]}</b><small>activation ${k + 2}</small></div><span>top half</span></div><div class="lane pop"><div class="byte actb"><b>${A[k]}</b><small>activation ${k + 1}</small></div><span>bottom half</span></div>`; })();
+    blocks.forEach((b, k) => { const p = st.pos(k); b.style.transform = `translate(${slotX(p.slot)}px,${ROW[p.row]}px)`; b.className = 'byte mk-w st-' + p.st + ((st.hl || []).includes(k) ? ' hl' : ''); });
+    zeros.forEach((z, s) => z.classList.toggle('show', (st.zero || []).includes(s)));
+    masks.forEach(m => m.classList.toggle('show', !!st.mask)); g('m-ml').classList.toggle('show', !!st.mask);
+    lanes.forEach(l => l.classList.toggle('show', !!st.lanes));
+    g('m-act').innerHTML = st.act === undefined ? '<span class="note">—</span>' : (() => { const k = st.act * 2; return `<div class="lane pop"><div class="byte actb${(st.hl || []).includes(k + 1) ? ' hl' : ''}"><b>${A[k + 1]}</b><small>activation ${k + 2}</small></div><span>top half</span></div><div class="lane pop"><div class="byte actb${(st.hl || []).includes(k) ? ' hl' : ''}"><b>${A[k]}</b><small>activation ${k + 1}</small></div><span>bottom half</span></div>`; })();
     const m = st.mac || [], tot = m.reduce((a, k) => a + P[k] * A[k], 0);
-    let h = m.map((k, j) => `<span class="term ${j === m.length - 1 && !st.fix && !st.shift ? 'pop' : ''}" style="--c:${COL[k]}">${P[k]}×${A[k]}</span>`).join(' + ') || '0';
+    let h = m.map(k => `<span class="term" style="--c:${COL[k]}">${P[k]}×${A[k]}</span>`).join(' + ') || '0';
     h += ` = <b>${tot}</b>`;
     if (st.fix) { const sa = A.reduce((a, b) => a + b, 0), tr = W.reduce((a, w, k) => a + w * A[k], 0); h += `<br><span class="pop">${tot} − 128 × ${sa} = <b>${tot - 128 * sa}</b> · check: ${W.map((w, k) => `(${w})×${A[k]}`).join(' + ')} = <b class="ok">${tr}</b></span>`; }
     g('m-tot').innerHTML = h;
@@ -339,7 +382,7 @@ mount('masks', f => {
     g('m-prev').disabled = i === 0; g('m-next').disabled = i === S.length - 1;
   };
   const stop = () => { clearInterval(timer); timer = 0; g('m-play').textContent = '▶ Play'; };
-  g('m-play').onclick = () => { if (timer) return stop(); if (i === S.length - 1) i = 0; draw(); g('m-play').textContent = '❚❚ Pause'; timer = setInterval(() => { if (i < S.length - 1) { i++; draw(); } else stop(); }, reduce ? 3200 : 2400); };
+  g('m-play').onclick = () => { if (timer) return stop(); if (i === S.length - 1) i = 0; draw(); g('m-play').textContent = '❚❚ Pause'; timer = setInterval(() => { if (i < S.length - 1) { i++; draw(); } else stop(); }, 2600); };
   g('m-prev').onclick = () => { stop(); if (i) { i--; draw(); } };
   g('m-next').onclick = () => { stop(); if (i < S.length - 1) { i++; draw(); } };
   draw();
@@ -396,4 +439,51 @@ mount('regs', f => {
   f.querySelectorAll('[data-l]').forEach(b => b.onclick = () => { stop(); L = b.dataset.l; build(); draw(); });
   build(); draw();
 });
+// ── 10. three ways to do 8 multiply-accumulates ──
+mount('tracks', f => {
+  const neon = [['ld', 'VLD1.8 d0 ← weights 1–8 (8 bytes)'], ['ld', 'VLD1.16 {d2,d3} ← activations 1–8'], ['un', 'VMOVL.S8 q0 ← widen the 8 weights to 16 bits'], ['m4', 'VMLAL.S16 acc += weights 1–4 × activations 1–4', 4], ['m4', 'VMLAL.S16 acc += weights 5–8 × activations 5–8', 4]];
+  const fb = [];
+  // byte-by-byte, scheduled so no load result is used by the next instruction
+  fb.push(['ld', 'LDRSB r1 ← weight 1'], ['ld', 'LDRSH r2 ← activation 1']);
+  for (let k = 1; k <= 8; k++) {
+    if (k < 8) fb.push(['ld', `LDRSB r${k % 2 ? 3 : 1} ← weight ${k + 1}`]);
+    fb.push(['m', `MLA acc += weight ${k} × activation ${k}`, 1], ['m2', '… MLA takes a 2nd cycle']);
+    if (k < 8) fb.push(['ld', `LDRSH r${k % 2 ? 4 : 2} ← activation ${k + 1}`]);
+  }
+  const sm = [];
+  for (const h of [0, 4]) {
+    sm.push(['ld', `LDR r9 ← weights ${h + 1}–${h + 4} (one word)`], ['ld', `LDR r11 ← activations ${h + 1}–${h + 2}`], ['ld', `LDR r12 ← activations ${h + 3}–${h + 4}`],
+      ['un', `AND lr ← r9 & mask → weights ${h + 1}, ${h + 2}`], ['m', `SMLABB accA += weight ${h + 1} × activation ${h + 1}`, 1], ['m', `SMLATT accB += weight ${h + 2} × activation ${h + 2}`, 1],
+      ['un', `AND lr ← (r9 >> 8) & mask → weights ${h + 3}, ${h + 4}`], ['m', `SMLABB accA += weight ${h + 3} × activation ${h + 3}`, 1], ['m', `SMLATT accB += weight ${h + 4} × activation ${h + 4}`, 1]);
+  }
+  sm.push(['un', 'ADD acc ← accA + accB']);
+  const T = [
+    {h: 'NEON', s: 'a phone-class core; the Brain has no NEON', L: neon},
+    {h: 'Byte by byte', s: 'the straightforward fallback on the ARM926', L: fb},
+    {h: 'Packed + SMLAxy', s: 'what this engine does on the ARM926', L: sm}
+  ];
+  f.append($(`<div>
+   <div class="row" role="group" aria-label="Animation controls"><button type="button" id="t-play">▶ Race</button><button type="button" id="t-step">Next cycle ›</button><button type="button" id="t-reset">Restart</button><span class="note" id="t-c"></span></div>
+   <div class="tk">${T.map((t, j) => `<div class="tk-col"><h4>${t.h}</h4><p class="note">${t.s}</p><p class="tk-st" id="t-s${j}"></p><ol>${t.L.map(([k, x]) => `<li class="k-${k}">${x}</li>`).join('')}</ol></div>`).join('')}</div>
+   <div class="legend"><span><i style="background:var(--muted)"></i>load</span><span><i style="background:var(--ok)"></i>unpack or combine</span><span><i style="background:var(--pos)"></i>multiply-accumulate</span><span><i style="background:color-mix(in srgb,var(--pos) 45%,var(--bg))"></i>2nd cycle of a multiply</span></div>
+   <p class="note">Each numbered line is one clock cycle. The NEON column is idealised: on a real core some of these instructions take more than one cycle. The ARM926 columns use the timings from section 5; <code>MLA</code> (a 32-bit multiply-accumulate) takes 2 cycles there, <code>SMLAxy</code> one.</p></div>`));
+  const g = id => f.querySelector('#' + id), cols = [...f.querySelectorAll('.tk-col ol')];
+  let c = 0, timer = 0; const max = Math.max(...T.map(t => t.L.length));
+  const draw = () => {
+    g('t-c').textContent = `cycle ${c} of ${max}`;
+    T.forEach((t, j) => {
+      [...cols[j].children].forEach((li, n) => { li.classList.toggle('now', n === c - 1); li.classList.toggle('past', n < c - 1); });
+      const macs = t.L.slice(0, c).reduce((a, x) => a + (x[2] || 0), 0), done = c >= t.L.length;
+      g('t-s' + j).innerHTML = done ? `<b class="ok">done: ${t.L.length} cycles</b> · ${(t.L.length / 8).toFixed(2)} per MAC` : `${macs} of 8 MACs`;
+    });
+    g('t-step').disabled = c >= max;
+    const now = f.querySelector('.tk li.now'); if (now && timer) now.scrollIntoView({block: 'nearest', inline: 'nearest'});
+  };
+  const stop = () => { clearInterval(timer); timer = 0; g('t-play').textContent = '▶ Race'; };
+  g('t-play').onclick = () => { if (timer) return stop(); if (c >= max) c = 0; g('t-play').textContent = '❚❚ Pause'; timer = setInterval(() => { c++; draw(); if (c >= max) stop(); }, 380); };
+  g('t-step').onclick = () => { stop(); if (c < max) { c++; draw(); } };
+  g('t-reset').onclick = () => { stop(); c = 0; draw(); };
+  draw();
+});
+
 })();
