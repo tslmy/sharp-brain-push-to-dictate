@@ -144,6 +144,10 @@
 <li><strong>The fix:</strong> <a href="https://en.wikipedia.org/wiki/Instruction_scheduling">instruction scheduling</a> by hand: order the instructions so nothing waits for a result that is not ready, and allocate registers so nothing goes through the stack.</li>
 </ul>
 <p>The engine's kernel works on a 2×2 block: two weight rows and two audio frames at a time, with four accumulators, one per row–frame pair. Each weight word loaded is used for both frames, and each activation word for both rows, which halves the loads.<span class="sidenote-wrap"><label for="s17" class="sn-num"></label><input type="checkbox" id="s17" class="sn-toggle"><span class="sidenote">This is <em>register blocking</em>, a form of <a href="https://en.wikipedia.org/wiki/Loop_nest_optimization">loop tiling</a>: compute a small tile of outputs at once so each loaded value is reused from a register.</span></span> That part was already right. The trouble was in what the compiler made of it.</p>
+<figure class="widget wide" data-w="block22">
+<figcaption><strong><em>A 2×2 block of the matrix multiply.</em></strong> Two strips of weights (rows 1 and 2) run across, two strips of audio frames run down, and they cross in a 2×2 tile of outputs, one per accumulator. Press play to walk along <var>k</var>: each value is loaded once and travels to the two outputs that need it. Switch to “one output at a time” to see what the block saves.</figcaption>
+<noscript><p>This figure needs JavaScript.</p></noscript>
+</figure>
 <p>Each multiply-accumulate was written as a pair of instructions on the same accumulator, <code>SMLABB</code> and then <code>SMLATT</code>. The second needs the first one's result, which is not ready for one cycle, so every pair stalled. The loop also needed more registers than the CPU has. The compiler kept some pointers on the stack and reloaded them on every pass, adding loads and stores, and some of those loads stalled too.<span class="sidenote-wrap"><label for="s18" class="sn-num"></label><input type="checkbox" id="s18" class="sn-toggle"><span class="sidenote">The <em>stack</em> is an area of main memory each function uses for its local values. When a compiler runs out of registers it stores some values there and loads them back when needed. That is called <a href="https://en.wikipedia.org/wiki/Register_allocation#Spilling">register spilling</a>.</span></span></p>
 <figure class="widget wide" data-w="regs">
 <figcaption><strong><em>The register file, one cycle at a time.</em></strong> The 16 boxes are the ARM926's registers, coloured by what each one holds. Press play: the running instruction outlines the registers it reads and fills the ones it writes. A blinking red outline is a stall: the instruction is waiting for that register. The bars count the multiply-accumulates each accumulator has received. Switch between the compiler's loop and the hand-written one.</figcaption>
@@ -169,24 +173,25 @@
 <li><strong>The fix:</strong> find the float work that runs once per value, and redo it with <a href="https://en.wikipedia.org/wiki/Fixed-point_arithmetic">fixed-point arithmetic</a> and <a href="https://en.wikipedia.org/wiki/Lookup_table">lookup tables</a>.<span class="sidenote-wrap"><label for="s20" class="sn-num"></label><input type="checkbox" id="s20" class="sn-toggle"><span class="sidenote"><em>Fixed point</em> stores a fractional number as an integer with an implied scale, for example 0.75 as 3 with a scale of 1/4. Additions and multiplications are then integer instructions plus shifts.</span></span></li>
 </ul>
 <p>The trace gives a price list. On the 4.8 s clip, these are averages per call:</p>
-<div class="tw"><table>
-<thead><tr><th>Operation</th><th>Cycles per call</th><th>Calls, original engine</th></tr></thead>
+<div class="tw"><table class="heat">
+<thead><tr><th>Operation</th><th class="num">Cycles per call</th><th class="num">Calls, original engine</th><th class="num">Cycles in total</th></tr></thead>
 <tbody>
-<tr><td><code>float</code> add</td><td>~65</td><td>10.0 million</td></tr>
-<tr><td><code>float</code> multiply</td><td>~40</td><td>11.9 million</td></tr>
-<tr><td><code>double</code> add</td><td>~145</td><td>0.85 million</td></tr>
-<tr><td><code>double</code> divide</td><td>~165</td><td>0.24 million</td></tr>
-<tr><td>Integer multiply-accumulate (<code>SMLABB</code>)</td><td>1</td><td>—</td></tr>
+<tr><td><code>float</code> add</td><td class="num" data-v="65">~65</td><td class="num" data-v="10.0">10 million</td><td class="num" data-v="650.0">~650 million</td></tr>
+<tr><td><code>float</code> multiply</td><td class="num" data-v="40">~40</td><td class="num" data-v="11.9">11.9 million</td><td class="num" data-v="476.0">~476 million</td></tr>
+<tr><td><code>double</code> add</td><td class="num" data-v="145">~145</td><td class="num" data-v="0.85">0.85 million</td><td class="num" data-v="123.25">~123 million</td></tr>
+<tr><td><code>double</code> divide</td><td class="num" data-v="165">~165</td><td class="num" data-v="0.24">0.24 million</td><td class="num" data-v="39.6">~40 million</td></tr>
+<tr><td>Integer multiply-accumulate (<code>SMLABB</code>)</td><td class="num" data-v="1">1</td><td class="num">—</td><td class="num">—</td></tr>
 </tbody></table></div>
-<p>Most of those calls came from five places. I rewrote each with integer arithmetic:</p>
-<div class="tw"><table>
-<thead><tr><th>Where</th><th>Before</th><th>After</th></tr></thead>
+<p>Most of those calls came from five places. I rewrote each with integer arithmetic. The time saved is estimated on a PC with the cycle model from section 5, for a 4.8 s sentence recorded the way the daemon records it; the code links point at the commit that made the change.</p>
+<div class="tw wide"><table class="heat">
+<thead><tr><th>Where</th><th>Before</th><th>After</th><th>Code</th><th class="num">Time saved<br><small>4.8 s sentence, est.</small></th></tr></thead>
 <tbody>
-<tr><td>Scaling each matrix output (dequantization)</td><td>int → float, then a float multiply and add per output</td><td>Fixed point: 16-bit mantissas multiplied as integers; the bias added at a fixed alignment</td></tr>
-<tr><td>Layer norm (13 per frame in the encoder)</td><td>~7 float calls per value, then quantized</td><td>Exact integer sums; one float square root per frame; output quantized directly</td></tr>
-<tr><td>Front end: tanh and group norm</td><td>~14 float calls per value</td><td>Lookup table with integer interpolation; <a href="https://arxiv.org/abs/1803.08494">group norm</a> folded into a per-channel multiply-add</td></tr>
-<tr><td>Reading the WAV file</td><td><code>double</code> arithmetic per sample (44.1 kHz stereo)</td><td>Integer sums: ~0.15 s saved per second of audio</td></tr>
-<tr><td>Start-up tables (rotary, exp, tanh)</td><td><code>sin</code>/<code>cos</code>/<code>exp</code> per entry, on every run</td><td>Recurrences from the <a href="https://en.wikipedia.org/wiki/List_of_trigonometric_identities#Angle_sum_and_difference_identities">angle-sum identities</a>: ~0.08 s less per utterance</td></tr>
+<tr><td>Scaling each matrix output (dequantization)</td><td>int → float, then a float multiply and add per output</td><td>Fixed point: 16-bit mantissas multiplied as integers; the bias added at a fixed alignment</td><td class="code-l"><a href="https://github.com/tslmy/sharp-brain-push-to-dictate/blob/ea6f0a150c7fbc1bfe2a22326a63846d14c50a62/src/moonstt.c#L903"><code>fx_out</code></a></td><td class="num" data-v="0.3">~0.3 s</td></tr>
+<tr><td>Layer norm (13 per frame in the encoder)</td><td>~7 float calls per value, then quantized</td><td>Exact integer sums; one float square root per frame; output quantized directly</td><td class="code-l"><a href="https://github.com/tslmy/sharp-brain-push-to-dictate/blob/ea6f0a150c7fbc1bfe2a22326a63846d14c50a62/src/moonstt.c#L775"><code>ln_quant</code></a></td><td class="num" data-v="0.55">~0.55 s</td></tr>
+<tr><td>Front end: tanh and group norm</td><td>~14 float calls per value</td><td>Lookup table with integer interpolation; <a href="https://arxiv.org/abs/1803.08494">group norm</a> folded into a per-channel multiply-add</td><td class="code-l"><a href="https://github.com/tslmy/sharp-brain-push-to-dictate/blob/ea6f0a150c7fbc1bfe2a22326a63846d14c50a62/src/moonstt.c#L851-L867">table</a>, <a href="https://github.com/tslmy/sharp-brain-push-to-dictate/blob/ea6f0a150c7fbc1bfe2a22326a63846d14c50a62/src/moonstt.c#L1300-L1390">use</a></td><td class="num" data-v="0.67">~0.67 s</td></tr>
+<tr><td>Reading the WAV file</td><td><code>double</code> arithmetic per sample (the daemon records 44.1 kHz stereo)</td><td>Integer sums with a box-filter resampler</td><td class="code-l"><a href="https://github.com/tslmy/sharp-brain-push-to-dictate/blob/ea6f0a150c7fbc1bfe2a22326a63846d14c50a62/src/main.c#L82-L113"><code>load_wav</code></a></td><td class="num" data-v="0.72">~0.7 s<br><small>0.15 s per second of audio</small></td></tr>
+<tr><td>Start-up tables (rotary, exp, tanh)</td><td><code>sin</code>/<code>cos</code>/<code>exp</code> per entry, on every run</td><td>Recurrences from the <a href="https://en.wikipedia.org/wiki/List_of_trigonometric_identities#Angle_sum_and_difference_identities">angle-sum identities</a></td><td class="code-l"><a href="https://github.com/tslmy/sharp-brain-push-to-dictate/blob/ea6f0a150c7fbc1bfe2a22326a63846d14c50a62/src/moonstt.c#L489">rotary</a>, <a href="https://github.com/tslmy/sharp-brain-push-to-dictate/blob/ea6f0a150c7fbc1bfe2a22326a63846d14c50a62/src/moonstt.c#L605-L610">exp</a></td><td class="num" data-v="0.2">~0.2 s</td></tr>
+<tr class="sum"><td>Total</td><td></td><td></td><td></td><td class="num">~2.4 s</td></tr>
 </tbody></table></div>
 <p>The daemon starts <code>moonstt</code> fresh for each utterance, so start-up cost is paid every time. It mattered more than it looks: clips longer than about 3.9 s also rebuilt the rotary-embedding table with thousands of <code>sin</code>/<code>cos</code> calls.</p>
 <p>Unlike Step 1, these changes are not bit-exact, so I checked each one against the float model (Step 3 explains how). None moved the accuracy beyond noise. Soft-float fell from 1.6 to 0.5 billion cycles on the 4.8 s clip. What is left is the rotary embeddings, the residual additions and the decoder's self-attention.</p>

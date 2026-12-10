@@ -213,3 +213,63 @@ svg.pp .on .pp-caret{animation:bl 1s steps(1) infinite}}
 .tk li.past{background:color-mix(in srgb,var(--k) 22%,var(--bg))}
 .tk li.now{background:var(--hl);color:#000}
 @media(max-width:600px){.mk-stage{transform:scale(.56);transform-origin:0 0;margin-bottom:-88px}.mk-wrap{overflow:hidden}}
+/* heat-coloured number columns */
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td.num[data-v]{background:color-mix(in srgb,var(--hl) calc(var(--h,0)*45%),transparent);padding-left:.6rem}
+table.heat td.num{padding-right:.6rem}
+th.num small,td.num small{font-weight:normal;color:var(--muted);font-size:.75em}
+td.code-l{font:.8rem/1.4 var(--sans)}
+tr.sum td{font-weight:bold;border-bottom:none}
+/* floating contents */
+.toc-float{display:none}
+@media(min-width:1180px){
+ body.has-float{padding-left:14rem}
+ body.has-float article .prose>nav.toc{display:none}
+ .toc-float{display:block;position:fixed;left:0;top:0;bottom:0;width:13rem;overflow-y:auto;padding:1.5rem .9rem 1.5rem 1.2rem;border-right:1px solid var(--rule);font:.8rem/1.4 var(--sans);background:var(--bg);z-index:5}
+ .toc-float h2{font-size:.75rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0 0 .6rem}
+ .toc-float ol{list-style:none;margin:0;padding:0}
+ .toc-float li{margin:0}
+ .toc-float a{display:block;padding:.28rem .5rem;border-left:2px solid transparent;color:var(--muted);text-decoration:none;border-radius:0 4px 4px 0}
+ .toc-float a:hover{color:var(--text)}
+ .toc-float a.cur{color:var(--text);border-left-color:var(--accent);background:var(--panel);font-weight:600}
+ .toc-btn{display:none}
+}
+@media(max-width:1179px){
+ .toc-btn{position:fixed;left:.8rem;bottom:.8rem;z-index:6;font:600 .85rem var(--sans);padding:.45rem .8rem;border-radius:999px;border:1px solid var(--rule);background:var(--bg);color:var(--text);box-shadow:0 2px 8px rgb(0 0 0/.18);cursor:pointer}
+ .toc-float.open{display:block;position:fixed;left:.8rem;bottom:3.4rem;max-height:70vh;overflow-y:auto;width:min(18rem,85vw);padding:.8rem 1rem;border:1px solid var(--rule);border-radius:8px;background:var(--bg);box-shadow:0 4px 18px rgb(0 0 0/.2);font:.88rem/1.4 var(--sans);z-index:6}
+ .toc-float h2{display:none}.toc-float ol{list-style:none;margin:0;padding:0}
+ .toc-float a{display:block;padding:.3rem .2rem;color:var(--text);text-decoration:none}
+ .toc-float a.cur{color:var(--accent);font-weight:600}
+}
+@media print{.toc-float,.toc-btn{display:none!important}body.has-float{padding-left:0}}
+/* 2x2 block figure */
+svg.b22{width:100%;max-width:40rem;height:auto;display:block;margin:.4rem auto 0;font:12px var(--sans)}
+svg.b22 text{fill:var(--text)}
+svg.b22 .mt{fill:var(--muted)}
+svg.b22 .cellw,svg.b22 .cella{fill:color-mix(in srgb,var(--muted) 10%,var(--bg));stroke:var(--rule)}
+svg.b22 .strip{fill:none;stroke-width:2;rx:6}
+svg.b22 .on{fill:color-mix(in srgb,var(--hl) 55%,var(--bg))}
+svg.b22 .done{fill:color-mix(in srgb,var(--hl) 18%,var(--bg))}
+svg.b22 .out{fill:color-mix(in srgb,var(--pos) 12%,var(--bg));stroke:var(--pos)}
+svg.b22 .out.hit{fill:color-mix(in srgb,var(--pos) 40%,var(--bg))}
+svg.b22 .dot{transition:transform .55s cubic-bezier(.4,.1,.3,1),opacity .2s}
+svg.b22 .num{font:600 12px var(--mono)}
+.b22-count{display:flex;gap:1.2rem;flex-wrap:wrap;font:.85rem var(--sans);margin-top:.5rem}
+.b22-count b{font-family:var(--mono)}
+/* equations in the register widget */
+.eqs{margin:.6rem 0;padding:.5rem .7rem;border:1px solid var(--rule);border-radius:6px;background:var(--bg);overflow-x:auto}
+.eq{display:flex;align-items:flex-end;gap:.15rem;white-space:nowrap;font:1rem/1.2 'Latin Modern Math','STIX Two Math','Cambria Math',Georgia,serif;margin:.15rem 0;min-width:max-content}
+.eq var,.eq i{font-style:italic}
+.eq sub{font-size:.68em;font-style:normal}
+.eq .t{display:inline-flex;flex-direction:column;align-items:center;padding:.1rem .25rem;border-radius:4px;transition:background .15s}
+.eq .t small{font:.68rem var(--mono);color:var(--muted)}
+.eq .op{padding:0 .1rem .9rem;color:var(--muted)}
+.eq .sym{border-radius:3px;padding:0 .05rem;transition:background .15s,box-shadow .15s}
+.eq .sym.ld{box-shadow:inset 0 -2px 0 var(--muted);background:color-mix(in srgb,var(--muted) 18%,transparent)}
+.eq .sym.unp{box-shadow:inset 0 -2px 0 var(--ok);background:color-mix(in srgb,var(--ok) 22%,transparent)}
+.eq .t.done{background:color-mix(in srgb,var(--pos) 16%,transparent)}
+.eq .t.now{background:var(--hl);color:#000}.eq .t.now small{color:#000}
+.eq .t.wait{outline:2px dashed var(--neg);outline-offset:1px}
+.eq .res{padding:0 .3rem .9rem;font-family:var(--mono);font-size:.85rem;min-width:7.5rem}
+.eq .lhs{padding-bottom:.9rem}
+.eq .reg{font:.72rem var(--mono);color:var(--muted);padding:0 .4rem .95rem 0;min-width:2.2rem}

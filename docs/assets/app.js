@@ -3,6 +3,13 @@
 const $ = (h) => { const t = document.createElement('template'); t.innerHTML = h.trim(); return t.content.firstElementChild; };
 const mount = (name, fn) => document.querySelectorAll('[data-w="' + name + '"]').forEach(fn);
 const hex = (n, w) => n.toString(16).toUpperCase().padStart(w, '0');
+// ── shared made-up numbers for the 2×2 block and the equations ──
+const NW = [[-17, 42, 5, -90], [23, -8, 61, 14]];   // weights: row r, position k
+const NX = [[3, -2, 4, 1], [-5, 7, 2, -6]];         // activations: frame f, position k
+const SUB = (a, b) => `<sub>${a},${b}</sub>`;
+const sgn = v => v < 0 ? '−' + (-v) : '' + v;
+const par = v => v < 0 ? `(${sgn(v)})` : `${v}`;
+
 
 // ── 1. pipeline ──
 const STAGES = [
@@ -394,30 +401,64 @@ const ROLES = {
   hand: {r0: ['ptr', 'weights, row 1'], r1: ['ptr', 'weights, row 2'], r2: ['ptr', 'activations'], r3: ['ptr', 'end marker'], r4: ['acc', 'total: row 1 × frame 1'], r5: ['acc', 'total: row 2 × frame 1'], r6: ['acc', 'total: row 1 × frame 2'], r7: ['acc', 'total: row 2 × frame 2'], r8: ['mask', 'the mask'], r9: ['data', 'weight word, row 1'], r10: ['data', 'weight word, row 2'], r11: ['data', 'activations, frame 1'], r12: ['data', 'activations, frame 2'], sp: ['sys', 'stack pointer'], lr: ['data', 'unpacked weights'], pc: ['sys', 'program counter']},
   gcc: {r0: ['ptr', 'activations, frame 1'], r1: ['ptr', 'pass counter'], r2: ['data', 'weights (scratch)'], r3: ['data', 'weights (scratch)'], r4: ['acc', 'total: row 2 × frame 2'], r5: ['data', 'scratch'], r6: ['data', 'activations, frame 1'], r7: ['data', 'activations, frame 2'], r8: ['data', 'scratch'], r9: ['acc', 'total: row 2 × frame 1'], r10: ['acc', 'total: row 1 × frame 1'], r11: ['mask', 'the mask'], r12: ['ptr', 'activations, frame 2'], sp: ['sys', 'stack pointer'], lr: ['acc', 'total: row 1 × frame 2'], pc: ['sys', 'program counter']}
 };
+const LOADS = {gcc: {5: {w: 0}, 9: {w: 1}, 6: {f: 0, k: 0}, 7: {f: 0, k: 2}, 11: {f: 1, k: 0}, 15: {f: 1, k: 2}, 22: {f: 0, k: 2}},
+  hand: {0: {w: 0}, 1: {w: 1}, 2: {f: 0, k: 0}, 3: {f: 1, k: 0}, 14: {f: 0, k: 2}, 15: {f: 1, k: 2}}};
+const MASKREG = {gcc: 'fp', hand: 'r8'};
+// What each instruction does to the maths: which symbols it loads or unpacks, which term it adds.
+const annotate = (L, rows) => {
+  const cont = {};
+  return rows.map(r => {
+    const regs = r.t.match(/\b(r\d+|sp|ip|lr|sl|fp)\b/g) || [], op = r.t.split(' ')[0];
+    if (LOADS[L][r.i]) { cont[regs[0]] = LOADS[L][r.i]; return {ld: LOADS[L][r.i]}; }
+    if (op === 'and') { const src = regs.slice(1).find(x => x !== MASKREG[L]), w = cont[src]; const u = {row: w.w, k: /lsr/.test(r.t) ? 2 : 0}; cont[regs[0]] = u; return {unp: u}; }
+    if (op.startsWith('sml')) { const w = cont[regs[1]], x = cont[regs[2]], hi = op === 'smlatt' ? 1 : 0; return {mac: {row: w.row, f: x.f, k: w.k + hi}}; }
+    return {};
+  });
+};
 const STACK = {gcc: [['sp, #4', 'pointer: weights, row 1'], ['sp, #8', 'pointer: weights, row 2'], ['sp, #12', 'a spare activation word'], ['sp, #16', 'loop end']], hand: []};
 mount('regs', f => {
   f.append($(`<div>
    <div class="row" role="group" aria-label="Loop"><button type="button" data-l="gcc" aria-pressed="true">Compiler’s loop</button><button type="button" data-l="hand" aria-pressed="false">Hand-written loop</button></div>
    <div class="row" role="group" aria-label="Animation controls"><button type="button" id="g-play">▶ Play</button><button type="button" id="g-step">Next cycle ›</button><button type="button" id="g-reset">Restart</button><label class="note">speed <input type="range" id="g-sp" min="1" max="5" step="1" value="2" aria-label="Speed"></label></div>
    <div class="rg-now" id="g-now" aria-live="polite"></div>
+   <div class="eqs" id="g-eq" aria-label="The four sums the loop computes, with made-up numbers"></div>
    <div class="rg-file" id="g-file"></div>
    <div class="rg-low"><div><div class="lab">Accumulators (MACs received, of 4 each)</div><div class="rg-acc" id="g-acc"></div></div><div><div class="lab">Stack (in memory)</div><div class="rg-stack" id="g-stack"></div></div></div>
    <div class="legend"><span><i class="k-acc"></i>accumulator</span><span><i class="k-ptr"></i>pointer</span><span><i class="k-data"></i>operands and scratch</span><span><i class="k-mask"></i>mask</span><span><i class="k-sys"></i>reserved</span></div>
    <p class="out" id="g-out"></p></div>`));
   const g = id => f.querySelector('#' + id);
-  let L = 'gcc', T = [], k = 0, timer = 0, sim;
+  let L = 'gcc', T = [], k = 0, timer = 0, sim, ann;
+  const accOf = (r, fr) => Object.keys(ROLES[L]).find(n => ROLES[L][n][1] === `total: row ${r + 1} × frame ${fr + 1}`);
+  const eqs = (done, ev) => {
+    const a = ev ? ann[ev.j] : {}, cur = a.mac, act = ev && !ev.stall;
+    const symW = (r, q) => `<span class="sym${act && ((a.ld && a.ld.w === r) ) ? ' ld' : ''}${act && a.unp && a.unp.row === r && (q === a.unp.k || q === a.unp.k + 1) ? ' unp' : ''}"><var>w</var>${SUB(r + 1, q + 1)}</span>`;
+    const symX = (q, fr) => `<span class="sym${act && a.ld && a.ld.f === fr && (q === a.ld.k || q === a.ld.k + 1) ? ' ld' : ''}"><var>x</var>${SUB(q + 1, fr + 1)}</span>`;
+    let h = '';
+    [[0, 0], [0, 1], [1, 0], [1, 1]].forEach(([r, fr]) => {
+      let tot = 0, n = 0;
+      const terms = [0, 1, 2, 3].map(q => {
+        const isDone = done.has(`${r}${fr}${q}`), isNow = cur && cur.row === r && cur.f === fr && cur.k === q;
+        if (isDone) { tot += NW[r][q] * NX[fr][q]; n++; }
+        return `<span class="t${isDone ? ' done' : ''}${isNow && act ? ' now' : ''}${isNow && !act ? ' wait' : ''}"><span>${symW(r, q)}·${symX(q, fr)}</span><small>${par(NW[r][q])}×${par(NX[fr][q])}</small></span>`;
+      }).join('<span class="op">+</span>');
+      h += `<div class="eq"><span class="reg">${accOf(r, fr)}</span><span class="lhs"><var>y</var>${SUB(r + 1, fr + 1)} =</span>${terms}<span class="res">= ${n ? sgn(tot) : '0'}${n === 4 ? ' ✓' : ` <span class="note">(${n} of 4)</span>`}</span></div>`;
+    });
+    g('g-eq').innerHTML = h + '<p class="note" style="margin:.3rem 0 0">Made-up numbers. <var>w</var>: weights, <var>x</var>: activations, <var>y</var>: the output each accumulator builds. Grey underline: just loaded. Green: just unpacked by the mask. Yellow: the multiply-accumulate running now. Dashed red: waiting on a stall.</p>';
+  };
   const build = () => {
-    sim = simLoop(LOOPS[L]); T = [];
+    sim = simLoop(LOOPS[L]); ann = annotate(L, sim.rows); T = [];
     sim.rows.forEach((r, j) => { for (let q = 0; q < r.stall; q++) T.push({j, stall: true}); for (let q = 0; q < r.len; q++) T.push({j, stall: false, first: q === 0}); });
     k = 0;
   };
   const draw = () => {
     const rows = sim.rows, ev = T[Math.min(k, T.length) - 1], done = k >= T.length;
     const macs = {}, waits = T.slice(0, k).filter(e => e.stall).length;
-    T.slice(0, k).forEach(e => { if (e.first && /^sml/.test(rows[e.j].t)) { const d = RN(rows[e.j].d[0]); macs[d] = (macs[d] || 0) + 1; } });
+    const fin = new Set();
+    T.slice(0, k).forEach(e => { if (e.first && /^sml/.test(rows[e.j].t)) { const d = RN(rows[e.j].d[0]); macs[d] = (macs[d] || 0) + 1; const m = ann[e.j].mac; fin.add(`${m.row}${m.f}${m.k}`); } });
     const r = ev ? rows[ev.j] : null, reads = r ? r.s.map(RN) : [], writes = r && !ev.stall ? r.d.map(RN) : [], wait = ev && ev.stall ? RN(r.why) : null;
     g('g-now').innerHTML = !ev ? '<p class="note">Press play, or step one cycle at a time.</p>' :
       `<p class="mono"><b>cycle ${k}</b> · <code>${r.t}</code></p><p>${ev.stall ? `<span class="bad">Stall.</span> It needs <b>${wait}</b>, which the previous instruction has not finished producing.` : explain(r.t)}</p>`;
+    eqs(fin, ev);
     const role = ROLES[L];
     g('g-file').innerHTML = REGS.map(n => `<div class="rg k-${role[n][0]}${reads.includes(n) ? ' rd' : ''}${writes.includes(n) ? ' wr' : ''}${wait === n ? ' wt' : ''}"><b>${n}</b><small>${role[n][1]}</small></div>`).join('');
     const accs = REGS.filter(n => role[n][0] === 'acc').sort((a, b) => role[a][1] < role[b][1] ? -1 : 1);
@@ -486,4 +527,101 @@ mount('tracks', f => {
   draw();
 });
 
+
+// ── 11. the 2×2 block, values travelling to the outputs that use them ──
+mount('block22', f => {
+  const CW = 48, CH = 28, WX = k => 74 + k * 54, OX = c => 304 + c * 52, OY = r => 196 + r * 38, XY = k => 24 + k * 34;
+  f.append($(`<div>
+   <div class="row" role="group" aria-label="Order"><button type="button" data-m="2" aria-pressed="true">2×2 block</button><button type="button" data-m="1" aria-pressed="false">One output at a time</button></div>
+   <div class="row" role="group" aria-label="Animation controls"><button type="button" id="b-play">▶ Play</button><button type="button" id="b-step">Next step ›</button><button type="button" id="b-reset">Restart</button></div>
+   <svg class="b22" viewBox="0 0 520 300" role="img" aria-label="Weight rows and activation frames crossing in a 2 by 2 tile of outputs"><g id="b-g"></g><g id="b-dots"></g></svg>
+   <div class="b22-count" id="b-c" aria-live="polite"></div>
+   <p class="note" id="b-n"></p></div>`));
+  const g = id => f.querySelector('#' + id);
+  let mode = 2, i = 0, timer = 0, steps = [];
+  const build = () => {
+    steps = [];
+    if (mode === 2) for (let k = 0; k < 4; k++) steps.push({loads: [['w', 0, k], ['w', 1, k], ['x', k, 0], ['x', k, 1]], macs: [[0, 0, k], [0, 1, k], [1, 0, k], [1, 1, k]]});
+    else for (let r = 0; r < 2; r++) for (let c = 0; c < 2; c++) for (let k = 0; k < 4; k++) steps.push({loads: [['w', r, k], ['x', k, c]], macs: [[r, c, k]]});
+  };
+  const ctr = (t, a, b) => t === 'w' ? [WX(b) + CW / 2, OY(a) + CH / 2 + 2] : [OX(b) + CW / 2, XY(a) + CH / 2];
+  const draw = (n, cur) => {
+    const sum = [[0, 0], [0, 0]], cnt = [[0, 0], [0, 0]];
+    let loads = 0, macs = 0;
+    steps.slice(0, n).forEach(st => { loads += st.loads.length; st.macs.forEach(([r, c, k]) => { sum[r][c] += NW[r][k] * NX[c][k]; cnt[r][c]++; macs++; }); });
+    const on = (t, a, b) => cur && cur.loads.some(l => l[0] === t && l[1] === a && l[2] === b);
+    const hit = (r, c) => cur && cur.macs.some(m => m[0] === r && m[1] === c);
+    let h = '';
+    [0, 1].forEach(r => h += `<rect class="strip" x="${WX(0) - 5}" y="${OY(r) - 3}" width="${OX(1) + CW + 5 - WX(0) + 5}" height="${CH + 8}" rx="7" stroke="var(--accent)" stroke-dasharray="${mode === 1 && !hit(r, 0) && !hit(r, 1) ? '3 4' : '0'}" opacity=".8"/><text x="6" y="${OY(r) + CH / 2 + 6}" class="mt">row ${r + 1}</text>`);
+    [0, 1].forEach(c => h += `<rect class="strip" x="${OX(c) - 3}" y="${XY(0) - 5}" width="${CW + 6}" height="${OY(1) + CH + 9 - XY(0) + 5}" rx="7" stroke="var(--pos)" stroke-dasharray="${mode === 1 && !hit(0, c) && !hit(1, c) ? '3 4' : '0'}" opacity=".8"/><text x="${OX(c) + CW / 2}" y="12" text-anchor="middle" class="mt">frame ${c + 1}</text>`);
+    for (let k = 0; k < 4; k++) {
+      h += `<text x="${OX(0) - 10}" y="${XY(k) + CH / 2 + 4}" text-anchor="end" class="mt">k=${k + 1}</text><text x="${WX(k) + CW / 2}" y="${OY(1) + CH + 26}" text-anchor="middle" class="mt">k=${k + 1}</text>`;
+      [0, 1].forEach(r => h += `<rect class="cellw${on('w', r, k) ? ' on' : ''}" x="${WX(k)}" y="${OY(r) + 2}" width="${CW}" height="${CH}" rx="4"/><text class="num" x="${WX(k) + CW / 2}" y="${OY(r) + CH / 2 + 6}" text-anchor="middle">${sgn(NW[r][k])}</text>`);
+      [0, 1].forEach(c => h += `<rect class="cella${on('x', k, c) ? ' on' : ''}" x="${OX(c)}" y="${XY(k)}" width="${CW}" height="${CH}" rx="4"/><text class="num" x="${OX(c) + CW / 2}" y="${XY(k) + CH / 2 + 4}" text-anchor="middle">${sgn(NX[c][k])}</text>`);
+    }
+    [0, 1].forEach(r => [0, 1].forEach(c => h += `<rect class="out${hit(r, c) ? ' hit' : ''}" x="${OX(c)}" y="${OY(r)}" width="${CW}" height="${CH + 4}" rx="4"/><text x="${OX(c) + CW / 2}" y="${OY(r) + 12}" text-anchor="middle" class="mt" style="font-size:9px">y${r + 1}${c + 1} · ${cnt[r][c]}/4</text><text class="num" x="${OX(c) + CW / 2}" y="${OY(r) + 27}" text-anchor="middle">${sgn(sum[r][c])}</text>`));
+    h += `<text x="${OX(1) + CW + 14}" y="${OY(0) + 14}" class="mt" style="font-size:11px">outputs:</text><text x="${OX(1) + CW + 14}" y="${OY(0) + 30}" class="mt" style="font-size:11px">one per</text><text x="${OX(1) + CW + 14}" y="${OY(0) + 46}" class="mt" style="font-size:11px">accumulator</text>`;
+    g('b-g').innerHTML = h;
+    g('b-c').innerHTML = `<span>values loaded <b>${loads}</b></span><span>multiply-accumulates <b>${macs}</b> of 16</span><span>loads per MAC <b>${macs ? (loads / macs).toFixed(2) : '—'}</b></span>`;
+    const m = cur ? steps.indexOf(cur) : -1;
+    g('b-n').textContent = n >= steps.length ? (mode === 2 ? 'Done: every weight and every activation was loaded once and used twice. 16 loads for 16 multiply-accumulates.' : 'Done: the same 16 multiply-accumulates needed 32 loads, because each value was fetched again for every output that uses it.') :
+      m < 0 ? 'Press play, or step through it.' : mode === 2 ? `Step ${m + 1} of 4: load position k=${m + 1} of both weight rows and both frames. Each value flies to the two outputs in its strip.` : `Step ${m + 1} of 16: output y${Math.floor(m / 8) + 1}${Math.floor(m / 4) % 2 + 1}, position k=${m % 4 + 1}. Two loads for one multiply-accumulate.`;
+    g('b-step').disabled = n >= steps.length;
+  };
+  const fly = () => {
+    if (i >= steps.length) return;
+    const st = steps[i], dots = g('b-dots'); dots.innerHTML = '';
+    draw(i, st);
+    const mv = [];
+    st.loads.forEach(([t, a, b]) => {
+      const [sx, sy] = ctr(t, a, b), v = t === 'w' ? NW[a][b] : NX[b][a];
+      st.macs.filter(([r, c]) => t === 'w' ? r === a : c === b).forEach(([r, c]) => {
+        const d = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        d.setAttribute('class', 'dot');
+        d.innerHTML = `<circle cx="${sx}" cy="${sy}" r="11" fill="${t === 'w' ? 'var(--accent)' : 'var(--pos)'}" opacity=".9"/><text x="${sx}" y="${sy + 3.5}" text-anchor="middle" style="font:600 9px var(--mono);fill:#fff">${sgn(v)}</text>`;
+        dots.appendChild(d);
+        mv.push([d, OX(c) + CW / 2 + (t === 'w' ? -9 : 9) - sx, OY(r) + 20 - sy]);
+      });
+    });
+    requestAnimationFrame(() => requestAnimationFrame(() => mv.forEach(([d, dx, dy]) => d.style.transform = `translate(${dx}px,${dy}px)`)));
+    const me = ++i;
+    setTimeout(() => { if (me !== i) return; draw(i, st); mv.forEach(([d]) => d.style.opacity = 0); }, 620);
+  };
+  const stop = () => { clearInterval(timer); timer = 0; g('b-play').textContent = '▶ Play'; };
+  const reset = () => { stop(); i = 0; g('b-dots').innerHTML = ''; draw(0, null); };
+  g('b-play').onclick = () => { if (timer) return stop(); if (i >= steps.length) reset(); g('b-play').textContent = '❚❚ Pause'; fly(); timer = setInterval(() => { if (i >= steps.length) return stop(); fly(); }, mode === 2 ? 1300 : 800); };
+  g('b-step').onclick = () => { stop(); fly(); };
+  g('b-reset').onclick = reset;
+  f.querySelectorAll('[data-m]').forEach(b => b.onclick = () => { mode = +b.dataset.m; f.querySelectorAll('[data-m]').forEach(x => x.setAttribute('aria-pressed', x === b)); build(); reset(); });
+  build(); reset();
+});
+
+// ── table columns coloured by magnitude ──
+document.querySelectorAll('table.heat').forEach(t => {
+  const rows = [...t.tBodies[0].rows], n = Math.max(...rows.map(r => r.cells.length));
+  for (let c = 0; c < n; c++) {
+    const cells = rows.map(r => r.cells[c]).filter(x => x && x.dataset.v), v = cells.map(x => Math.log(+x.dataset.v));
+    if (cells.length < 2) continue;
+    const lo = Math.min(...v), hi = Math.max(...v);
+    cells.forEach((x, j) => x.style.setProperty('--h', hi > lo ? (.08 + .92 * (v[j] - lo) / (hi - lo)).toFixed(2) : 1));
+  }
+});
+
+// ── contents that float on the left, with the current section marked ──
+(() => {
+  const nav = document.querySelector('nav.toc'); if (!nav) return;
+  const box = document.createElement('aside');
+  box.className = 'toc-float'; box.setAttribute('aria-label', 'Contents');
+  box.innerHTML = '<h2>Contents</h2>' + nav.querySelector('ol').outerHTML;
+  const btn = document.createElement('button');
+  btn.className = 'toc-btn'; btn.type = 'button'; btn.textContent = '☰ Contents'; btn.setAttribute('aria-expanded', 'false');
+  document.body.append(box, btn); document.body.classList.add('has-float');
+  btn.onclick = () => { const o = box.classList.toggle('open'); btn.setAttribute('aria-expanded', o); };
+  const links = [...box.querySelectorAll('a')], secs = links.map(a => document.querySelector(a.getAttribute('href')));
+  links.forEach(a => a.addEventListener('click', () => { box.classList.remove('open'); btn.setAttribute('aria-expanded', 'false'); }));
+  let raf = 0;
+  const spy = () => { raf = 0; let cur = -1; secs.forEach((s, j) => { if (s && s.getBoundingClientRect().top < 140) cur = j; }); links.forEach((a, j) => a.classList.toggle('cur', j === cur)); };
+  addEventListener('scroll', () => { if (!raf) raf = requestAnimationFrame(spy); }, {passive: true});
+  spy();
+})();
 })();
