@@ -251,7 +251,7 @@
 </tbody></table></div>
 <p>The model predicts about 1.5×. A useful check: the ARM and PC builds produce bit-identical encoder outputs, so a regression test on a PC covers the device build.</p>
 <h3 id="measured">Measured on the device</h3>
-<p>At the end I plugged the Brain in. It is a PW-SH3 on Linux 6.1. I built both engines from the same tree and ran them on five clips, old and new alternating, three times each. Four clips are sentences from a speech synthesizer and the fifth is the JFK recording. The table shows median wall time, from start to typed text, at the CPU's full 454 MHz (more on why that needs saying below):</p>
+<p>At the end I plugged the Brain in. It is a PW-SA3 running Linux 6.1 with the PW-SH3 board support (the two share a design). I built both engines from the same tree and ran them on five clips, old and new alternating, three times each. Four clips are sentences from a speech synthesizer and the fifth is the JFK recording. The table shows median wall time, from start to typed text, at the CPU's full 454 MHz (more on why that needs saying below):</p>
 <div class="tw"><table class="heat">
 <thead><tr><th>Clip</th><th class="num">Length</th><th class="num">Original engine</th><th class="num">Current engine</th><th class="num">Speed-up</th></tr></thead>
 <tbody>
@@ -300,7 +300,7 @@
 <h2>11. The hold-to-talk daemon</h2>
 <p><code>moonstt-dictate</code> watches the input device for the key (default 172, <code>KEY_HOMEPAGE</code>). The rules, from <code>dictate.c</code>: taps under 0.4 s are ignored, and recording stops at 25 s. Leading and trailing silence is trimmed, and pauses over 0.5 s are shortened, so a spoken full stop can turn into a comma. The text is typed with a trailing space unless you pass <code>-n</code>.</p>
 <figure class="widget wide" data-w="hud">
-<figcaption><strong><em>The HUD, a to-scale mock of the 854×480 screen.</em></strong> Press and hold the HOME button (mouse, touch, or Space/Enter) and let go. Choose a typing backend and where the cursor is. The wait uses the current engine's speed measured on a PW-SH3 at 454 MHz, about 4× real time.</figcaption>
+<figcaption><strong><em>The HUD, a to-scale mock of the 854×480 screen.</em></strong> Press and hold the HOME button (mouse, touch, or Space/Enter) and let go. Choose a typing backend and where the cursor is. The wait uses the current engine's speed measured on a PW-SA3 at 454 MHz, about 4× real time.</figcaption>
 <noscript><p>This figure needs JavaScript.</p></noscript>
 </figure>
 <h3>Typing backends</h3>
@@ -335,7 +335,7 @@
 <section id="limits">
 <h2>13. What the numbers do and do not show</h2>
 <ul>
-<li><strong>The speed-up was measured on one unit.</strong> A PW-SH3, five clips, three runs each, at both 240 and 454 MHz. Per-step savings that no counter isolates are still PC estimates.</li>
+<li><strong>The speed-up was measured on one unit.</strong> A PW-SA3, five clips, three runs each, at both 240 and 454 MHz. Per-step savings that no counter isolates are still PC estimates.</li>
 <li><strong>The test set is small.</strong> 26 clips: 8 real recordings (LibriSpeech, a JFK speech, two TIMIT-style sentences, a Samuel Beckett reading) and 18 sentences from espeak. One word is about 0.4 points of word error rate.</li>
 <li><strong>Still about 4× real time.</strong> A 5 s sentence takes about 20 s. This is for note-taking, not live captions.</li>
 <li><strong>English only.</strong> Moonshine Tiny v1 is English, and the output vocabulary is cut to ASCII tokens.</li>

@@ -14,7 +14,7 @@ on the device (i.MX28, ARM926EJ-S, no FPU/NEON, 128 MB RAM) with
 
 Interactive explainer: <https://tslmy.github.io/sharp-brain-push-to-dictate/> (GitHub Pages, from `docs/`).
 
-Speed is the catch: about **4x real time** on a PW-SH3 at its full 454 MHz (a 5 s
+Speed is the catch: about **4x real time** on a PW-SA3 (PW-SH3 board support) at its full 454 MHz (a 5 s
 sentence takes ~20 s), 1.34x faster than the earlier engine (see
 [Performance](#performance-pw-sh3)). It is for note-taking, not live captions.
 
@@ -114,7 +114,7 @@ rebuilt `.dtb` next to the kernel and set `fdt_file=` (keep a copy of the old on
 
 ## Performance (PW-SH3)
 
-Measured December 2026 at 454 MHz: both engines built from the same tree, run
+Measured December 2026 on a PW-SA3 running the PW-SH3 board support, at 454 MHz: both engines built from the same tree, run
 back to back on the same device, 3 runs per clip, median wall time (start to
 text). Four clips are synthesized speech, the fifth is the JFK sample from
 whisper.cpp.
