@@ -14,10 +14,9 @@ on the device (i.MX28, ARM926EJ-S, no FPU/NEON, 128 MB RAM) with
 
 Interactive explainer: <https://tslmy.github.io/sharp-brain-push-to-dictate/> (GitHub Pages, from `docs/`).
 
-Speed is the catch. On a PW-SH3 in December 2026 the current engine ran at
-about **7x real time** (a 5 s sentence takes ~35 s), 1.37x faster than the
-earlier engine measured in the same session (see [Performance](#performance-pw-sh3)).
-It is for note-taking, not live captions.
+Speed is the catch: about **4x real time** on a PW-SH3 at its full 454 MHz (a 5 s
+sentence takes ~20 s), 1.34x faster than the earlier engine (see
+[Performance](#performance-pw-sh3)). It is for note-taking, not live captions.
 
 ## Requirements
 
@@ -115,26 +114,27 @@ rebuilt `.dtb` next to the kernel and set `fdt_file=` (keep a copy of the old on
 
 ## Performance (PW-SH3)
 
-Measured December 2026: both engines built from the same tree, run back to back
-on the same device, 3 runs per clip, median wall time (start to text). Four
-clips are synthesized speech, the fifth is the JFK sample from whisper.cpp.
+Measured December 2026 at 454 MHz: both engines built from the same tree, run
+back to back on the same device, 3 runs per clip, median wall time (start to
+text). Four clips are synthesized speech, the fifth is the JFK sample from
+whisper.cpp.
 
 | Clip (after trimming) | Earlier engine | Current engine | Speed-up |
 |---|---|---|---|
-| 1.82 s | 17.2 s (RTF 9.4) | 12.3 s (RTF 6.7) | 1.40x |
-| 3.02 s | 27.7 s (RTF 9.2) | 20.7 s (RTF 6.8) | 1.34x |
-| 4.96 s | 47.1 s (RTF 9.5) | 35.0 s (RTF 7.0) | 1.35x |
-| 7.74 s | 77.6 s (RTF 10.0) | 58.0 s (RTF 7.5) | 1.34x |
-| 8.78 s (JFK) | 86.0 s (RTF 9.8) | 60.2 s (RTF 6.9) | 1.43x |
-| all five | 255.5 s | 186.1 s | **1.37x** |
+| 1.82 s | 9.7 s (RTF 5.3) | 7.1 s (RTF 3.9) | 1.37x |
+| 3.02 s | 15.5 s (RTF 5.1) | 11.9 s (RTF 3.9) | 1.30x |
+| 4.96 s | 26.4 s (RTF 5.3) | 20.1 s (RTF 4.1) | 1.31x |
+| 7.74 s | 43.5 s (RTF 5.6) | 32.8 s (RTF 4.2) | 1.33x |
+| 8.78 s (JFK) | 47.4 s (RTF 5.4) | 34.4 s (RTF 3.9) | 1.37x |
+| all five | 142.5 s | 106.3 s | **1.34x** |
 
-The encoder gained 1.40x and the decoder 1.15x. `tools/perf/`, the PC cycle
-model, had predicted 1.47x.
+`tools/perf/`, the PC cycle model, had predicted 1.47x.
 
-Earlier measurements of the earlier engine on a PW-SH3 gave RTF ~4.8-5.5, so
-this session ran both engines ~1.8x slower. The kernel reports 119.7 BogoMIPS,
-which hints at a CPU clock well under 454 MHz. The ratio between the engines is
-the reliable number.
+**Check your CPU clock.** If `/proc/cpuinfo` shows about 120 BogoMIPS instead of
+about 226, the CPU is at 240 MHz and everything runs ~1.8x slower. This happens
+when Linux is started from a Windows CE boot-menu U-Boot that leaves the clock
+where CE set it. The fix belongs in the bootloader: set 454 MHz, with HCLK at
+CPU/3, before booting Linux.
 
 On the device the current engine also fixed two transcripts that the earlier
 one got wrong ("please, please"; "And to my fellow America"). On 8 real speech

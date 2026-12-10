@@ -88,9 +88,9 @@ mount('quant', f => {
 });
 
 // ── 3. RTF ──
-// Measured on a PW-SH3, Dec 2026: median of 3 runs, wall time / trimmed audio length.
-const PTS = [[1.82, 9.45], [3.02, 9.16], [4.96, 9.50], [7.74, 10.02], [8.78, 9.79]]; // original engine
-const EST = [[1.82, 6.74], [3.02, 6.84], [4.96, 7.05], [7.74, 7.49], [8.78, 6.86]]; // current engine
+// Measured on a PW-SH3 at 454 MHz, Dec 2026: median of 3 runs, wall time / trimmed audio length.
+const PTS = [[1.82, 5.34], [3.02, 5.14], [4.96, 5.33], [7.74, 5.62], [8.78, 5.39]]; // original engine
+const EST = [[1.82, 3.90], [3.02, 3.94], [4.96, 4.05], [7.74, 4.23], [8.78, 3.92]]; // current engine
 const interp = (P, s) => { if (s <= P[0][0]) return P[0][1]; for (let i = 1; i < P.length; i++) if (s <= P[i][0]) { const [a, b] = P[i - 1], [c, d] = P[i]; return b + (d - b) * (s - a) / (c - a); } return P[P.length - 1][1]; };
 mount('rtf', f => {
   f.append($(`<div>
@@ -105,16 +105,16 @@ mount('rtf', f => {
     const L = +g('r-l').value, r0 = interp(PTS, L), r1 = interp(EST, L), w0 = L * r0, w1 = L * r1;
     g('r-lv').textContent = L.toFixed(1) + ' s';
     g('r-out').innerHTML = `current engine: RTF ≈ <b>${r1.toFixed(1)}</b> → you wait about <b>${w1.toFixed(0)} s</b> after you let go (was ${w0.toFixed(0)} s)` + (L > 8.8 ? ' <span class="note">(beyond 8.8 s both lines are extrapolated)</span>' : '');
-    g('r-m0').style.width = Math.min(100, w0 / 250 * 100) + '%'; g('r-t0').textContent = w0.toFixed(0) + ' s, measured';
-    g('r-m1').style.width = Math.min(100, w1 / 250 * 100) + '%'; g('r-t1').textContent = w1.toFixed(0) + ' s, measured';
-    const X = x => 30 + x / 25 * 360, Y = y => 125 - y / 250 * 110;
+    g('r-m0').style.width = Math.min(100, w0 / 140 * 100) + '%'; g('r-t0').textContent = w0.toFixed(0) + ' s, measured';
+    g('r-m1').style.width = Math.min(100, w1 / 140 * 100) + '%'; g('r-t1').textContent = w1.toFixed(0) + ' s, measured';
+    const X = x => 30 + x / 25 * 360, Y = y => 125 - y / 140 * 110;
     const path = P => { let p = ''; for (let s = 0.5; s <= 25; s += 0.5) p += (p ? 'L' : 'M') + X(s).toFixed(1) + ' ' + Y(s * interp(P, s)).toFixed(1); return p; };
     g('r-svg').innerHTML = `<line x1="30" y1="125" x2="390" y2="125" stroke="var(--rule)"/><line x1="30" y1="15" x2="30" y2="125" stroke="var(--rule)"/>` +
-      [0, 5, 10, 15, 20, 25].map(s => `<text x="${X(s)}" y="138" text-anchor="middle">${s}s</text>`).join('') + [0, 125, 250].map(y => `<text x="26" y="${Y(y) + 4}" text-anchor="end">${y}</text>`).join('') +
+      [0, 5, 10, 15, 20, 25].map(s => `<text x="${X(s)}" y="138" text-anchor="middle">${s}s</text>`).join('') + [0, 70, 140].map(y => `<text x="26" y="${Y(y) + 4}" text-anchor="end">${y}</text>`).join('') +
       `<path d="${path(PTS)}" fill="none" stroke="var(--pos)" stroke-width="1.5" stroke-dasharray="4 3"/><path d="${path(EST)}" fill="none" stroke="var(--neg)" stroke-width="2"/>` +
       `<line x1="${X(L)}" y1="${Y(w0)}" x2="${X(L)}" y2="${Y(w1)}" stroke="var(--hl)" stroke-width="2"/><circle cx="${X(L)}" cy="${Y(w1)}" r="5" fill="var(--hl)" stroke="var(--text)"/>` +
       PTS.map(([a, b]) => `<circle cx="${X(a)}" cy="${Y(a * b)}" r="3" fill="var(--pos)"/>`).join('') + EST.map(([a, b]) => `<circle cx="${X(a)}" cy="${Y(a * b)}" r="3" fill="var(--neg)"/>`).join('') +
-      `<text x="44" y="22" style="fill:var(--pos);font-size:8.5px">● original engine</text><text x="44" y="33" style="fill:var(--neg);font-size:8.5px">● current engine (both measured on a PW-SH3)</text>`;
+      `<text x="44" y="22" style="fill:var(--pos);font-size:8.5px">● original engine</text><text x="44" y="33" style="fill:var(--neg);font-size:8.5px">● current engine (both measured on a PW-SH3, 454 MHz)</text>`;
     g('r-note').textContent = 'Each line interpolates between its own dots. Recordings stop at 25 s, and squeezed pauses make the effective clip shorter than the time you held the key.';
   };
   g('r-l').addEventListener('input', draw); draw();
@@ -151,8 +151,8 @@ mount('hud', f => {
     const held = (performance.now() - t0) / 1000;
     if (held < 0.4) { hud.hidden = true; state = 'idle'; setLog('held ' + held.toFixed(2) + ' s < 0.4 s → ignored, nothing recorded.'); return; }
     if (silent === true) { state = 'xcr'; }
-    state = 'xcr'; const ff = g('h-f').checked ? 5 : 1, need = Math.min(held, 25) * 7 / ff, ts = performance.now();
-    setLog('RTF ≈ 7 (measured on a PW-SH3) → a ' + held.toFixed(1) + ' s clip needs ~' + (held * 7).toFixed(0) + ' s' + (ff > 1 ? ' (shown ×5 faster)' : '') + '.');
+    state = 'xcr'; const ff = g('h-f').checked ? 5 : 1, need = Math.min(held, 25) * 4 / ff, ts = performance.now();
+    setLog('RTF ≈ 4 (measured on a PW-SH3 at 454 MHz) → a ' + held.toFixed(1) + ' s clip needs ~' + (held * 4).toFixed(0) + ' s' + (ff > 1 ? ' (shown ×5 faster)' : '') + '.');
     show(1, 'Transcribing… 0s');
     timer = setInterval(() => { const e = (performance.now() - ts) / 1000; show(1, 'Transcribing… ' + Math.floor(e * ff) + 's'); if (e >= need) finish(!silentMode); }, 200);
   };
