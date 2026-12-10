@@ -14,10 +14,10 @@ on the device (i.MX28, ARM926EJ-S, no FPU/NEON, 128 MB RAM) with
 
 Interactive explainer: <https://tslmy.github.io/sharp-brain-push-to-dictate/> (GitHub Pages, from `docs/`).
 
-Speed is the catch: about **5x real time** as last measured on the device (a 5 s
-sentence takes ~25 s); the engine changes of December 2026 are estimated to bring
-that to about **3.5x** (see [Performance](#performance-pw-sh3)). It is for
-note-taking, not live captions.
+Speed is the catch. On a PW-SH3 in December 2026 the current engine ran at
+about **7x real time** (a 5 s sentence takes ~35 s), 1.37x faster than the
+earlier engine measured in the same session (see [Performance](#performance-pw-sh3)).
+It is for note-taking, not live captions.
 
 ## Requirements
 
@@ -115,27 +115,32 @@ rebuilt `.dtb` next to the kernel and set `fdt_file=` (keep a copy of the old on
 
 ## Performance (PW-SH3)
 
-| Clip | Real-time factor |
-|---|---|
-| 2 s | ~4.8 |
-| 4-6 s | ~5.0-5.3 |
-| 8 s, with pauses squeezed | ~5.5 |
+Measured December 2026: both engines built from the same tree, run back to back
+on the same device, 3 runs per clip, median wall time (start to text). Four
+clips are synthesized speech, the fifth is the JFK sample from whisper.cpp.
 
-These are device measurements of the earlier engine. The current engine has not
-been timed on a device yet; `tools/perf/` estimates it from a PC (ARM926 pipeline
-model over a QEMU trace, plus simulated cache misses, calibrated to the table
-above):
+| Clip (after trimming) | Earlier engine | Current engine | Speed-up |
+|---|---|---|---|
+| 1.82 s | 17.2 s (RTF 9.4) | 12.3 s (RTF 6.7) | 1.40x |
+| 3.02 s | 27.7 s (RTF 9.2) | 20.7 s (RTF 6.8) | 1.34x |
+| 4.96 s | 47.1 s (RTF 9.5) | 35.0 s (RTF 7.0) | 1.35x |
+| 7.74 s | 77.6 s (RTF 10.0) | 58.0 s (RTF 7.5) | 1.34x |
+| 8.78 s (JFK) | 86.0 s (RTF 9.8) | 60.2 s (RTF 6.9) | 1.43x |
+| all five | 255.5 s | 186.1 s | **1.37x** |
 
-| Clip | Earlier engine (estimate) | Current engine (estimate) |
-|---|---|---|
-| 1.1 s | RTF 5.2 | RTF 3.3 |
-| 2.9 s | RTF 5.2 | RTF 3.6 |
-| 4.8 s | RTF 5.2 | RTF 3.5 |
-| 6.6 s | RTF 5.5 | RTF 3.8 |
+The encoder gained 1.40x and the decoder 1.15x. `tools/perf/`, the PC cycle
+model, had predicted 1.47x.
 
-On 8 real speech clips the word error rate is the float model's (5.1%; the
-earlier engine had 8.8%), and the encoder output is ~31 dB from the float
-model's (earlier: ~17 dB). Per-stage timings: `moonstt -v`.
+Earlier measurements of the earlier engine on a PW-SH3 gave RTF ~4.8-5.5, so
+this session ran both engines ~1.8x slower. The kernel reports 119.7 BogoMIPS,
+which hints at a CPU clock well under 454 MHz. The ratio between the engines is
+the reliable number.
+
+On the device the current engine also fixed two transcripts that the earlier
+one got wrong ("please, please"; "And to my fellow America"). On 8 real speech
+clips on a PC, the word error rate is the float model's (5.1%; the earlier
+engine had 8.8%), and the encoder output is ~31 dB from the float model's
+(earlier: ~17 dB). Per-stage timings: `moonstt -v`.
 
 ## How it works
 
