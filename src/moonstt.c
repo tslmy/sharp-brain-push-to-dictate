@@ -3,9 +3,9 @@
  *
  * Weights are int8 (per output row), activations are int16 (12-bit, dynamic
  * scale), and the matrix kernels use SMLABB/SMLATT on the offset-binary
- * packed weights written by tools/convert.py.  Attention scores and P*V are
- * integer too.  Remaining elementwise work (layer norm, GELU, rotary, ...) is
- * float and is the next thing to move to fixed point.
+ * packed weights written by tools/convert.py.  Attention scores and P*V,
+ * layer/group norm and output scaling are integer too.  Rotary, residual adds
+ * and the decoder's self-attention are still float (soft-float on the target).
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -91,68 +91,6 @@ static inline int32_t dot_w(const uint32_t *w, const int16_t *a, int n4)
 	return s;
 }
 
-/* same weights against two activation rows (weight loads shared) */
-static inline void dot_w2(const uint32_t *w, const int16_t *a, const int16_t *b, int n4, int32_t *ra, int32_t *rb)
-{
-	int32_t s = 0, t = 0;
-	int i;
-#ifdef HAVE_SMLA
-	const int32_t *a32 = (const int32_t *)a, *b32 = (const int32_t *)b;
-	for (i = 0; i < n4; i++) {
-		uint32_t x = w[i], lo = x & 0x00ff00ffu, hi = (x >> 8) & 0x00ff00ffu;
-		int32_t a0 = a32[2 * i], a1 = a32[2 * i + 1], b0 = b32[2 * i], b1 = b32[2 * i + 1];
-		SMLA2(s, lo, a0);
-		SMLA2(s, hi, a1);
-		SMLA2(t, lo, b0);
-		SMLA2(t, hi, b1);
-	}
-#else
-	s = dot_w(w, a, n4);
-	t = dot_w(w, b, n4);
-	(void)i;
-#endif
-	*ra = s;
-	*rb = t;
-}
-
-/* two weight rows x two activation rows: r = {w0.a, w1.a, w0.b, w1.b} */
-static inline void dot_w22(const uint32_t *w0, const uint32_t *w1, const int16_t *a, const int16_t *b, int n4,
-			   int32_t *r)
-{
-#ifdef HAVE_SMLA
-	int32_t s0 = 0, s1 = 0, t0 = 0, t1 = 0;
-	const int32_t *a32 = (const int32_t *)a, *b32 = (const int32_t *)b;
-	int i;
-	for (i = 0; i < n4; i++) {
-		uint32_t x = w0[i], y = w1[i];
-		uint32_t lo = x & 0x00ff00ffu, hi = (x >> 8) & 0x00ff00ffu;
-		uint32_t lo2 = y & 0x00ff00ffu, hi2 = (y >> 8) & 0x00ff00ffu;
-		int32_t a0 = a32[2 * i], a1 = a32[2 * i + 1], b0 = b32[2 * i], b1 = b32[2 * i + 1];
-		if (!(i & 7)) {
-			PLD(w0 + i + 16);
-			PLD(w1 + i + 16);
-		}
-		SMLA2(s0, lo, a0);
-		SMLA2(s0, hi, a1);
-		SMLA2(s1, lo2, a0);
-		SMLA2(s1, hi2, a1);
-		SMLA2(t0, lo, b0);
-		SMLA2(t0, hi, b1);
-		SMLA2(t1, lo2, b0);
-		SMLA2(t1, hi2, b1);
-	}
-	r[0] = s0;
-	r[1] = s1;
-	r[2] = t0;
-	r[3] = t1;
-#else
-	r[0] = dot_w(w0, a, n4);
-	r[1] = dot_w(w1, a, n4);
-	r[2] = dot_w(w0, b, n4);
-	r[3] = dot_w(w1, b, n4);
-#endif
-}
-
 /* two weight rows x one activation row */
 static inline void dot_w12(const uint32_t *w0, const uint32_t *w1, const int16_t *a, int n4, int32_t *r)
 {
@@ -182,6 +120,146 @@ static inline void dot_w12(const uint32_t *w0, const uint32_t *w1, const int16_t
 #endif
 }
 
+
+#ifdef HAVE_SMLA
+/* Hand-scheduled ARMv5TE kernels.  The compiler keeps each SMLABB/SMLATT
+ * pair on one accumulator back to back (a 1-cycle interlock each) and spills
+ * pointers to the stack in the 2x2 loop; these keep everything in registers
+ * and interleave independent accumulators.
+ *
+ * k22: two weight rows x two frames.  `il` is the two frames' activations
+ * interleaved per pair of int16: a0(k,k+1) b0(k,k+1) a0(k+2,k+3) b0(k+2,k+3)...
+ * r = {w0.a, w1.a, w0.b, w1.b}; n4 (weight words per row) must be even. */
+void moonstt_k22(const uint32_t *w0, const uint32_t *w1, const int32_t *il, int n4, int32_t *r);
+/* k12: two weight rows x one frame (plain int16 activations); n4 even. */
+void moonstt_k12(const uint32_t *w0, const uint32_t *w1, const int16_t *a, int n4, int32_t *r);
+__asm__(
+	"	.text\n"
+	"	.align 2\n"
+	"	.global moonstt_k22\n"
+	"	.type moonstt_k22, %function\n"
+	"moonstt_k22:\n"
+	"	push {r4-r11, lr}\n"
+	"	add r3, r0, r3, lsl #2\n" /* end of w0 */
+	"	mov r4, #0\n"
+	"	mov r5, #0\n"
+	"	mov r6, #0\n"
+	"	mov r7, #0\n"
+	"	mov r8, #0xff\n"
+	"	orr r8, r8, #0xff0000\n"
+	"1:\n"
+	".rept 2\n"
+	"	ldr r9, [r0], #4\n"
+	"	ldr r10, [r1], #4\n"
+	"	ldr r11, [r2], #4\n"
+	"	ldr r12, [r2], #4\n"
+	"	and lr, r9, r8\n"
+	"	smlabb r4, lr, r11, r4\n"
+	"	smlabb r6, lr, r12, r6\n"
+	"	smlatt r4, lr, r11, r4\n"
+	"	smlatt r6, lr, r12, r6\n"
+	"	and lr, r10, r8\n"
+	"	smlabb r5, lr, r11, r5\n"
+	"	smlabb r7, lr, r12, r7\n"
+	"	smlatt r5, lr, r11, r5\n"
+	"	smlatt r7, lr, r12, r7\n"
+	"	ldr r11, [r2], #4\n"
+	"	ldr r12, [r2], #4\n"
+	"	and lr, r8, r9, lsr #8\n"
+	"	smlabb r4, lr, r11, r4\n"
+	"	smlabb r6, lr, r12, r6\n"
+	"	smlatt r4, lr, r11, r4\n"
+	"	smlatt r6, lr, r12, r6\n"
+	"	and lr, r8, r10, lsr #8\n"
+	"	smlabb r5, lr, r11, r5\n"
+	"	smlabb r7, lr, r12, r7\n"
+	"	smlatt r5, lr, r11, r5\n"
+	"	smlatt r7, lr, r12, r7\n"
+	".endr\n"
+	"	cmp r0, r3\n"
+	"	bne 1b\n"
+	"	ldr r0, [sp, #36]\n"
+	"	stmia r0, {r4-r7}\n"
+	"	pop {r4-r11, pc}\n"
+	"	.size moonstt_k22, .-moonstt_k22\n"
+	"\n"
+	"	.align 2\n"
+	"	.global moonstt_k12\n"
+	"	.type moonstt_k12, %function\n"
+	"moonstt_k12:\n"
+	"	push {r4-r11, lr}\n"
+	"	add r3, r0, r3, lsl #2\n"
+	"	mov r4, #0\n"
+	"	mov r5, #0\n"
+	"	mov r8, #0xff\n"
+	"	orr r8, r8, #0xff0000\n"
+	"1:\n"
+	".rept 2\n"
+	"	ldr r9, [r0], #4\n"
+	"	ldr r10, [r1], #4\n"
+	"	ldr r11, [r2], #4\n"
+	"	ldr r12, [r2], #4\n"
+	"	and lr, r9, r8\n"
+	"	and r6, r10, r8\n"
+	"	smlabb r4, lr, r11, r4\n"
+	"	smlabb r5, r6, r11, r5\n"
+	"	smlatt r4, lr, r11, r4\n"
+	"	smlatt r5, r6, r11, r5\n"
+	"	and lr, r8, r9, lsr #8\n"
+	"	and r6, r8, r10, lsr #8\n"
+	"	smlabb r4, lr, r12, r4\n"
+	"	smlabb r5, r6, r12, r5\n"
+	"	smlatt r4, lr, r12, r4\n"
+	"	smlatt r5, r6, r12, r5\n"
+	".endr\n"
+	"	cmp r0, r3\n"
+	"	bne 1b\n"
+	"	ldr r0, [sp, #36]\n"
+	"	stmia r0, {r4, r5}\n"
+	"	pop {r4-r11, pc}\n"
+	"	.size moonstt_k12, .-moonstt_k12\n");
+#else
+/* Portable versions with the same interface and memory layout. */
+static void moonstt_k22(const uint32_t *w0, const uint32_t *w1, const int32_t *il, int n4, int32_t *r)
+{
+	int32_t s0 = 0, s1 = 0, t0 = 0, t1 = 0;
+	const int16_t *p = (const int16_t *)il;
+	int i, k;
+	for (i = 0; i < n4; i++, p += 8) {
+		uint32_t x = w0[i], y = w1[i];
+		/* bytes of x are taps k, k+2, k+1, k+3 (offset binary) */
+		int xw[4] = { (int)(x & 0xff), (int)((x >> 16) & 0xff), (int)((x >> 8) & 0xff), (int)(x >> 24) };
+		int yw[4] = { (int)(y & 0xff), (int)((y >> 16) & 0xff), (int)((y >> 8) & 0xff), (int)(y >> 24) };
+		/* p: a(k) a(k+1) b(k) b(k+1) a(k+2) a(k+3) b(k+2) b(k+3) */
+		static const int ao[4] = { 0, 1, 4, 5 };
+		for (k = 0; k < 4; k++) {
+			s0 += xw[k] * p[ao[k]];
+			s1 += yw[k] * p[ao[k]];
+			t0 += xw[k] * p[ao[k] + 2];
+			t1 += yw[k] * p[ao[k] + 2];
+		}
+	}
+	r[0] = s0;
+	r[1] = s1;
+	r[2] = t0;
+	r[3] = t1;
+}
+#define moonstt_k12 dot_w12
+#endif
+
+/* interleave two int16 activation rows for moonstt_k22 (n4 words of 4 taps) */
+static inline void il_pair(const int16_t *a, const int16_t *b, int n4, int32_t *il)
+{
+	const int32_t *a32 = (const int32_t *)a, *b32 = (const int32_t *)b;
+	int i;
+	for (i = 0; i < n4; i++) {
+		il[4 * i] = a32[2 * i];
+		il[4 * i + 1] = b32[2 * i];
+		il[4 * i + 2] = a32[2 * i + 1];
+		il[4 * i + 3] = b32[2 * i + 1];
+	}
+}
+
 /* signed int16 . int16, n multiple of 2 */
 static inline int32_t dot16(const int16_t *a, const int16_t *b, int n)
 {
@@ -207,6 +285,81 @@ static inline int32_t dot16(const int16_t *a, const int16_t *b, int n)
 	return s;
 }
 
+
+/* d22: int16 dot products of two rows against two rows, nw 32-bit words
+ * (2 taps each, nw >= 1): r = {a0.b0, a0.b1, a1.b0, a1.b1}. */
+#ifdef HAVE_SMLA
+void moonstt_d22(const int16_t *a0, const int16_t *a1, const int16_t *b0, const int16_t *b1, int nw, int32_t *r);
+__asm__(
+	"	.text\n"
+	"	.align 2\n"
+	"	.global moonstt_d22\n"
+	"	.type moonstt_d22, %function\n"
+	"moonstt_d22:\n"
+	"	push {r4-r11, lr}\n"
+	"	ldr r12, [sp, #36]\n"         /* nw */
+	"	mov r4, #0\n"
+	"	mov r5, #0\n"
+	"	mov r6, #0\n"
+	"	mov r7, #0\n"
+	"	add lr, r0, r12, lsl #2\n"   /* end of a0 */
+	"	tst r12, #1\n"
+	"	beq 2f\n"
+	"	ldr r8, [r0], #4\n"
+	"	ldr r9, [r1], #4\n"
+	"	ldr r10, [r2], #4\n"
+	"	ldr r11, [r3], #4\n"
+	"	smlabb r4, r8, r10, r4\n"
+	"	smlabb r5, r8, r11, r5\n"
+	"	smlabb r6, r9, r10, r6\n"
+	"	smlabb r7, r9, r11, r7\n"
+	"	smlatt r4, r8, r10, r4\n"
+	"	smlatt r5, r8, r11, r5\n"
+	"	smlatt r6, r9, r10, r6\n"
+	"	smlatt r7, r9, r11, r7\n"
+	"2:\n"
+	"	cmp r0, lr\n"
+	"	beq 3f\n"
+	"1:\n"
+	".rept 2\n"
+	"	ldr r8, [r0], #4\n"
+	"	ldr r9, [r1], #4\n"
+	"	ldr r10, [r2], #4\n"
+	"	ldr r11, [r3], #4\n"
+	"	smlabb r4, r8, r10, r4\n"
+	"	smlabb r5, r8, r11, r5\n"
+	"	smlabb r6, r9, r10, r6\n"
+	"	smlabb r7, r9, r11, r7\n"
+	"	smlatt r4, r8, r10, r4\n"
+	"	smlatt r5, r8, r11, r5\n"
+	"	smlatt r6, r9, r10, r6\n"
+	"	smlatt r7, r9, r11, r7\n"
+	".endr\n"
+	"	cmp r0, lr\n"
+	"	bne 1b\n"
+	"3:\n"
+	"	ldr r0, [sp, #40]\n"
+	"	stmia r0, {r4-r7}\n"
+	"	pop {r4-r11, pc}\n"
+	"	.size moonstt_d22, .-moonstt_d22\n");
+#else
+static void moonstt_d22(const int16_t *a0, const int16_t *a1, const int16_t *b0, const int16_t *b1, int nw, int32_t *r)
+{
+	int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+	int i;
+	for (i = 0; i < 2 * nw; i++) {
+		s0 += a0[i] * b0[i];
+		s1 += a0[i] * b1[i];
+		s2 += a1[i] * b0[i];
+		s3 += a1[i] * b1[i];
+	}
+	r[0] = s0;
+	r[1] = s1;
+	r[2] = s2;
+	r[3] = s3;
+}
+#endif
+
 /* ------------------------------------------------------------------ */
 /* model                                                               */
 
@@ -214,6 +367,7 @@ typedef struct {
 	int o, i;
 	const float *sw, *bias;
 	const uint32_t *w;
+	const uint32_t *rq; /* per row: scale and bias as packed mantissa/exponent (see rq_pack) */
 } lin_t;
 
 typedef struct {
@@ -228,7 +382,9 @@ typedef struct {
 struct moonstt {
 	void *map;
 	size_t maplen;
-	lin_t c1, c2, c3;
+	lin_t c1, c2, c3, c3nb; /* c3nb: conv3 without bias (residual pass) */
+	float *zero_bias;
+	uint32_t *c3nb_rq;
 	const float *gn_w, *gn_b;
 	layer_t enc[NL], dec[NL];
 	const float *enc_ln, *dec_ln;
@@ -257,16 +413,51 @@ static const void *take(size_t n)
 	return p;
 }
 
-static lin_t take_lin(int o, int i)
+/* Output scaling without soft-float.  Each row's weight scale and bias are
+ * kept as (24-bit mantissa, sign, exponent) words, unpacked from the IEEE bits
+ * with integer operations only: f = mant * 2^(exp-64-23) * (sign ? -1 : 1).
+ * Packing: bits 31..8 mantissa (with the implicit 1), bit 7 sign,
+ * bits 6..0 exponent + 64.  Zero (and denormals) pack to 0. */
+static uint32_t rq_pack(float f)
+{
+	uint32_t u;
+	int ex;
+	memcpy(&u, &f, 4);
+	ex = (int)((u >> 23) & 0xff) - 127;
+	if (ex < -63) /* zero, denormal or negligible */
+		return 0;
+	if (ex > 63)
+		ex = 63;
+	return (((u & 0x7fffffu) | 0x800000u) << 8) | ((u >> 31) << 7) | (uint32_t)(ex + 64);
+}
+
+#define RQ_CAP (2 * 65536)
+static uint32_t *rq_arena;
+static size_t rq_used;
+
+/* with_rq: precompute the packed per-row scale/bias for lin_run */
+static lin_t take_lin_x(int o, int i, int with_rq)
 {
 	lin_t l;
+	int j;
 	l.o = o;
 	l.i = i;
 	l.sw = take(o * 4);
 	l.bias = take(o * 4);
 	l.w = take((size_t)o * i);
+	l.rq = NULL;
+	if (with_rq && rq_arena && rq_used + 2 * (size_t)o <= RQ_CAP) {
+		uint32_t *rq = rq_arena + rq_used;
+		rq_used += 2 * (size_t)o;
+		for (j = 0; j < o; j++) {
+			rq[2 * j] = rq_pack(l.sw[j]);
+			rq[2 * j + 1] = rq_pack(l.bias[j]);
+		}
+		l.rq = rq;
+	}
 	return l;
 }
+#define take_lin(o, i) take_lin_x(o, i, 1)
 
 static int map_file(const char *path, void **p, size_t *len)
 {
@@ -295,12 +486,22 @@ static void rope_prepare(moonstt *m, int n)
 	free(m->rope_s);
 	m->rope_c = malloc((size_t)n * (ROT / 2) * 4);
 	m->rope_s = malloc((size_t)n * (ROT / 2) * 4);
-	for (p = 0; p < n; p++)
-		for (i = 0; i < ROT / 2; i++) {
-			double a = p * (double)m->inv_freq[i];
-			m->rope_c[p * (ROT / 2) + i] = (float)cos(a);
-			m->rope_s[p * (ROT / 2) + i] = (float)sin(a);
+	/* cos/sin(p * f) by rotation recurrence (soft-float cos/sin cost ~10k
+	 * cycles each here), re-anchored with exact values every 32 positions */
+	for (i = 0; i < ROT / 2; i++) {
+		double f = m->inv_freq[i], C = cos(f), S = sin(f), c = 1, sn = 0, t;
+		for (p = 0; p < n; p++) {
+			if (!(p & 31)) {
+				c = cos(p * f);
+				sn = sin(p * f);
+			}
+			m->rope_c[p * (ROT / 2) + i] = (float)c;
+			m->rope_s[p * (ROT / 2) + i] = (float)sn;
+			t = c * C - sn * S;
+			sn = sn * C + c * S;
+			c = t;
 		}
+	}
 	m->rope_n = n;
 }
 
@@ -329,9 +530,22 @@ moonstt *moonstt_load(const char *dir)
 		return NULL;
 	}
 	rd_p = (const unsigned char *)m->map + 8 + 32;
+	rq_arena = malloc(RQ_CAP * 4);
+	rq_used = 0;
 	m->c1 = take_lin(D, 128);
 	m->c2 = take_lin(2 * D, 7 * D);
 	m->c3 = take_lin(D, 3 * 2 * D);
+	m->c3nb = m->c3;
+	m->zero_bias = calloc(D, 4);
+	m->c3nb.bias = m->zero_bias;
+	if (m->c3.rq) {
+		m->c3nb_rq = malloc(D * 8);
+		for (i = 0; i < D; i++) {
+			m->c3nb_rq[2 * i] = m->c3.rq[2 * i];
+			m->c3nb_rq[2 * i + 1] = 0;
+		}
+		m->c3nb.rq = m->c3nb_rq;
+	}
 	m->gn_w = take(D * 4);
 	m->gn_b = take(D * 4);
 	for (l = 0; l < NL; l++) {
@@ -363,7 +577,7 @@ moonstt *moonstt_load(const char *dir)
 		y->fc2 = take_lin(D, FF);
 	}
 	m->dec_ln = take(D * 4);
-	m->emb = take_lin(VOCAB, D);
+	m->emb = take_lin_x(VOCAB, D, 0);
 	if ((size_t)(rd_p - (const unsigned char *)m->map) > m->maplen) {
 		fprintf(stderr, "moonstt: model file truncated\n");
 		return NULL;
@@ -389,8 +603,11 @@ moonstt *moonstt_load(const char *dir)
 	}
 	if (m->n_lm & 1) /* rows are scored in pairs */
 		m->lm_ids[m->n_lm++] = m->lm_ids[0];
-	for (i = 0; i < 4096; i++)
-		m->exp_lut[i] = (int16_t)lrint(2048.0 * exp(-i / 256.0));
+	{
+		double v = 2048.0, r = exp(-1.0 / 256.0); /* 2048 * exp(-i/256) by recurrence */
+		for (i = 0; i < 4096; i++, v *= r)
+			m->exp_lut[i] = (int16_t)(v + 0.5);
+	}
 	for (i = 0; i < ROT / 2; i++)
 		m->inv_freq[i] = (float)(1.0 / pow(10000.0, (2.0 * i) / ROT));
 	rope_prepare(m, MAXDEC);
@@ -407,6 +624,10 @@ void moonstt_free(moonstt *m)
 	free(m->rope_c);
 	free(m->rope_s);
 	free(m->lm_ids);
+	free(rq_arena);
+	rq_arena = NULL;
+	free(m->zero_bias);
+	free(m->c3nb_rq);
 	free(m);
 }
 
@@ -461,7 +682,7 @@ static inline int q_one(float x, int k, int lim)
 {
 	uint32_t u = fbits(x), mag = u & 0x7fffffffu;
 	int e = (int)(mag >> 23), sh = 150 - e - k, v;
-	if (sh >= 24)
+	if (sh > 24) /* |x|*2^k < 0.5 (sh == 24 is [0.5, 1), which rounds to 1) */
 		return 0;
 	if (sh < 1)
 		sh = 1;
@@ -476,7 +697,7 @@ static inline int q_one_raw(float x, int k)
 {
 	uint32_t u = fbits(x), mag = u & 0x7fffffffu;
 	int e = (int)(mag >> 23), sh = 150 - e - k, v;
-	if (sh >= 24)
+	if (sh > 24)
 		return 0;
 	v = (int)(((mag & 0x7fffffu) | 0x800000u) + (1u << (sh - 1))) >> sh;
 	return (u >> 31) ? -v : v;
@@ -509,18 +730,143 @@ static void quant(const float *x, int n, int16_t *q, float *scale, int32_t *sum)
 	*sum = s;
 }
 
+/* Layer norm fused with quant(), in integers: the soft-float version cost
+ * ~7 library calls per element.  x is read once as fixed point (24 bits),
+ * mean/variance are exact integer sums, and only 1/sqrt(var) is float (once
+ * per row).  Output: the same 12-bit power-of-two quantisation as quant(). */
+#define LNW_MAX 40
+static struct {
+	const float *w;
+	int16_t q[D];
+	int kw;
+} lnw_tab[LNW_MAX];
+static int lnw_n;
+
+static const int16_t *lnw_get(const float *w, int *kw)
+{
+	int i, k;
+	uint32_t mxb = 0x00800000u;
+	for (i = 0; i < lnw_n; i++)
+		if (lnw_tab[i].w == w) {
+			*kw = lnw_tab[i].kw;
+			return lnw_tab[i].q;
+		}
+	if (lnw_n == LNW_MAX)
+		return NULL;
+	for (i = 0; i < D; i++) {
+		uint32_t u = fbits(w[i]) & 0x7fffffffu;
+		if (u > mxb)
+			mxb = u;
+	}
+	k = pow2_k(mxb, 15); /* |w| * 2^k < 2^15 */
+	for (i = 0; i < D; i++)
+		lnw_tab[lnw_n].q[i] = (int16_t)q_one(w[i], k, 32767);
+	lnw_tab[lnw_n].w = w;
+	lnw_tab[lnw_n].kw = k;
+	*kw = k;
+	return lnw_tab[lnw_n++].q;
+}
+
+static inline int bitlen64(uint64_t v)
+{
+	return v >> 32 ? 64 - __builtin_clz((uint32_t)(v >> 32)) : (v ? 32 - __builtin_clz((uint32_t)v) : 0);
+}
+
+static void ln_quant(const float *x, const float *w, int16_t *q, float *scale, int32_t *sum)
+{
+	int32_t X[D], M;
+	int64_t S = 0, V = 0;
+	uint64_t zmax = 0;
+	uint32_t mxb = 0x00800000u, rb;
+	int i, kx, kw, s1, re, t, sh;
+	int32_t rm, s = 0;
+	const int16_t *W = lnw_get(w, &kw);
+	float r;
+	if (!W) { /* table full: float path */
+		float h[D];
+		layernorm(x, w, h, D);
+		quant(h, D, q, scale, sum);
+		return;
+	}
+	for (i = 0; i < D; i++) {
+		uint32_t u = fbits(x[i]) & 0x7fffffffu;
+		if (u > mxb)
+			mxb = u;
+	}
+	kx = pow2_k(mxb, 23); /* |X| < 2^23 (q_one needs a shift of at least 1) */
+	for (i = 0; i < D; i++) {
+		X[i] = q_one(x[i], kx, 1 << 24);
+		S += X[i];
+	}
+	M = (int32_t)((S >= 0 ? S + D / 2 : S - D / 2) / D);
+	for (i = 0; i < D; i++) {
+		int32_t d = X[i] - M;
+		X[i] = d;
+		V += (int64_t)d * d;
+	}
+	/* r = 1/sqrt(var + eps), var = V/D * 2^(-2kx): one soft-float sqrt per row */
+	r = 1.0f / sqrtf((float)V * (1.0f / D) * pow2f(-2 * kx) + 1e-5f);
+	/* r = rm * 2^re with a 16-bit mantissa */
+	rb = fbits(r);
+	rm = (int32_t)(((rb & 0x7fffffu) | 0x800000u) >> 8);
+	re = (int)((rb >> 23) & 0xff) - 127 - 15;
+	for (i = 0; i < D; i++) {
+		int64_t z = (int64_t)X[i] * W[i]; /* < 2^39 */
+		uint64_t az = z < 0 ? (uint64_t)-z : (uint64_t)z;
+		if (az > zmax)
+			zmax = az;
+	}
+	if (!zmax) {
+		for (i = 0; i < D; i++)
+			q[i] = 0;
+		*scale = 1e-20f;
+		*sum = 0;
+		return;
+	}
+	s1 = bitlen64(zmax) - 30;
+	if (s1 < 0)
+		s1 = 0;
+	/* p = (z >> s1) * rm; max p sets the output shift so that max |q| is in [2048, 4095] */
+	t = bitlen64((zmax >> s1) * (uint64_t)rm) - 12;
+	if (t < 1)
+		t = 1;
+	for (i = 0; i < D; i++) {
+		int64_t z = (int64_t)X[i] * W[i];
+		int32_t zs = (int32_t)(z >> s1);
+		int64_t p = (int64_t)zs * rm;
+		int v = (int)((p + ((int64_t)1 << (t - 1))) >> t);
+		if (v > 4095)
+			v = 4095;
+		if (v < -4095)
+			v = -4095;
+		q[i] = (int16_t)v;
+		s += v;
+	}
+	sh = s1 + re - kx - kw + t;
+	*scale = pow2f(sh);
+	*sum = s;
+}
+
 static float gelu_lut[2049]; /* gelu(k/128), k = -1024..1024 */
-static float tanh_lut[2562]; /* x in [-5, 5], step 1/256 */
+static int16_t tanh_q14[2562]; /* tanh(x), x in [-5, 5] step 1/256, Q14 */
 
 static void luts_init(void)
 {
 	int i;
-	for (i = 0; i < 2049; i++) {
-		double x = (i - 1024) / 128.0;
-		gelu_lut[i] = (float)(0.5 * x * (1.0 + erf(x * 0.70710678118654752)));
+	for (i = 1024; i < 2049; i++) { /* erf is odd: compute x >= 0, mirror */
+		double x = (i - 1024) / 128.0, er = erf(x * 0.70710678118654752);
+		gelu_lut[i] = (float)(0.5 * x * (1.0 + er));
+		gelu_lut[2048 - i] = (float)(-0.5 * x * (1.0 - er));
 	}
-	for (i = 0; i < 2562; i++)
-		tanh_lut[i] = (float)tanh(-5.0 + i / 256.0);
+	{
+		/* tanh(x) = (e - 1) / (e + 1) with e = exp(2x) by recurrence */
+		double e = 1.0, r = exp(2.0 / 256.0);
+		for (i = 1280; i < 2562; i++, e *= r) { /* x >= 0, then mirror (tanh is odd) */
+			tanh_q14[i] = (int16_t)floor(16384.0 * (e - 1.0) / (e + 1.0) + 0.5);
+			if (i <= 2560)
+				tanh_q14[2560 - i] = (int16_t)-tanh_q14[i];
+		}
+	}
 }
 
 static inline float gelu(float x)
@@ -529,19 +875,6 @@ static inline float gelu(float x)
 	if (mag >= 0x41000000u) /* |x| >= 8 */
 		return (u >> 31) ? 0.0f : x;
 	return gelu_lut[q_one_raw(x, 7) + 1024];
-}
-
-static inline float tanh_fast(float x)
-{
-	float f;
-	int i;
-	if (x >= 4.99f)
-		return 1.0f;
-	if (x <= -4.99f)
-		return -1.0f;
-	f = (x + 5.0f) * 256.0f;
-	i = (int)f;
-	return tanh_lut[i] + (f - (float)i) * (tanh_lut[i + 1] - tanh_lut[i]);
 }
 
 static inline float silu(float x)
@@ -563,9 +896,99 @@ static inline float i2f_scaled(int32_t x, int e)
 	return f;
 }
 
+/* acc * 2^e * scale + bias for one output, from rq words, in 32-bit integer
+ * arithmetic (int64 shifts are slow on ARMv5).  The product uses 16-bit
+ * mantissas (relative error < 2^-15, far below the 12-bit activation steps
+ * that follow); the bias is added exactly at 30-bit alignment. */
+static inline float fx_out(int32_t acc, int e, const uint32_t *rq)
+{
+	uint32_t sw = rq[0], bw = rq[1], a, P, bits, ua;
+	int la, E, neg, lz, ex;
+	int32_t S;
+	float f;
+	if (!acc || !sw) {
+		if (!bw)
+			return 0.0f;
+		S = (int32_t)(bw >> 8);
+		if (bw & 0x80)
+			S = -S;
+		E = (int)(bw & 0x7f) - 64 - 23;
+		goto norm;
+	}
+	neg = (acc < 0) ^ (int)((sw >> 7) & 1);
+	a = acc < 0 ? (uint32_t)-acc : (uint32_t)acc;
+	la = __builtin_clz(a);
+	P = ((a << la) >> 16) * (sw >> 16); /* [2^30, 2^32) */
+	/* value = P * 2^E */
+	E = e + 16 - la + (int)(sw & 0x7f) - 64 - 15;
+	if (!bw) {
+		lz = P >> 31 ? 0 : 1;
+		P <<= lz;
+		ua = (P >> 8) + ((P >> 7) & 1); /* 24 bits, round half up */
+		ex = E + 31 - lz + 127;
+		if (ua >> 24) {
+			ua >>= 1;
+			ex++;
+		}
+		if (ex <= 0)
+			return 0.0f;
+		bits = (neg ? 0x80000000u : 0) | ((uint32_t)(ex > 254 ? 254 : ex) << 23) | (ua & 0x7fffffu);
+		memcpy(&f, &bits, 4);
+		return f;
+	} else {
+		int32_t bm = (int32_t)(bw >> 8), Pp = (int32_t)(P >> 2), d;
+		int Eb = (int)(bw & 0x7f) - 64 - 23;
+		if (bw & 0x80)
+			bm = -bm;
+		if (neg)
+			Pp = -Pp;
+		E += 2;
+		d = Eb - E; /* bias = bm * 2^(E + d) */
+		if (d > 6) { /* bias dominates: move to the bias's scale (|bm| < 2^24) */
+			int k = d - 6;
+			S = (k > 31 ? 0 : (Pp >> k)) + bm * 64;
+			E = Eb - 6;
+		} else if (d >= 0)
+			S = Pp + bm * (1 << d);
+		else
+			S = Pp + (d < -31 ? 0 : (bm >> -d));
+	}
+norm:
+	if (!S)
+		return 0.0f;
+	neg = S < 0;
+	ua = neg ? (uint32_t)-S : (uint32_t)S;
+	lz = __builtin_clz(ua);
+	ua <<= lz;
+	ex = E + 31 - lz + 127;
+	P = (ua >> 8) + ((ua >> 7) & 1);
+	if (P >> 24) {
+		P >>= 1;
+		ex++;
+	}
+	if (ex <= 0)
+		return 0.0f;
+	bits = (neg ? 0x80000000u : 0) | ((uint32_t)(ex > 254 ? 254 : ex) << 23) | (P & 0x7fffffu);
+	memcpy(&f, &bits, 4);
+	return f;
+}
+
 static inline int exp_of(float pow2) /* exact exponent of a power-of-two float */
 {
 	return (int)((fbits(pow2) >> 23) & 0xff) - 127;
+}
+
+/* scratch for interleaved activation pairs (single-threaded engine) */
+static int32_t *il_mem;
+static size_t il_cap;
+static int32_t *il_buf(size_t words)
+{
+	if (words > il_cap) {
+		free(il_mem);
+		il_cap = words + 1024;
+		il_mem = malloc(il_cap * 4);
+	}
+	return il_mem;
 }
 
 /* out[t*o+j] = W[j] . qa[t*stride ...]  for t<T */
@@ -583,17 +1006,25 @@ static void lin_run_chunked(const lin_t *L, const int16_t *qa, int stride, const
 	const int n4 = L->i / 4, o = L->o, nch = n4 / KCW;
 	int32_t acc[CTB * 576];
 	int tb, j, t, c;
+	int32_t *il;
 	for (tb = 0; tb < T; tb += CTB) {
 		int te = tb + CTB < T ? tb + CTB : T, nt = te - tb;
 		memset(acc, 0, (size_t)nt * o * 4);
+		/* chunk-major: the frame pairs of one K-chunk are contiguous, so
+		 * they spread over the cache sets (pair-major rows 8 KB apart
+		 * alias into a few sets and thrash the 4-way cache) */
+		il = il_buf((size_t)(nt / 2) * 4 * n4);
+		for (c = 0; c < nch; c++)
+			for (t = tb; t + 1 < te; t += 2)
+				il_pair(qa + (size_t)t * stride + c * (KCW * 4), qa + (size_t)(t + 1) * stride + c * (KCW * 4),
+					KCW, il + ((size_t)c * (nt / 2) + ((t - tb) >> 1)) * 4 * KCW);
 		for (c = 0; c < nch; c++) {
 			for (j = 0; j < o; j += 2) {
 				const uint32_t *w0 = L->w + (size_t)j * n4 + (size_t)c * KCW, *w1 = w0 + n4;
 				for (t = tb; t + 1 < te; t += 2) {
 					int32_t r[4];
 					int32_t *a0 = acc + (size_t)(t - tb) * o + j, *a1 = a0 + o;
-					dot_w22(w0, w1, qa + (size_t)t * stride + c * (KCW * 4),
-						qa + (size_t)(t + 1) * stride + c * (KCW * 4), KCW, r);
+					moonstt_k22(w0, w1, il + ((size_t)c * (nt / 2) + ((t - tb) >> 1)) * 4 * KCW, KCW, r);
 					a0[0] += r[0];
 					a0[1] += r[1];
 					a1[0] += r[2];
@@ -601,7 +1032,7 @@ static void lin_run_chunked(const lin_t *L, const int16_t *qa, int stride, const
 				}
 				if (t < te) {
 					int32_t r[2], *a0 = acc + (size_t)(t - tb) * o + j;
-					dot_w12(w0, w1, qa + (size_t)t * stride + c * (KCW * 4), KCW, r);
+					moonstt_k12(w0, w1, qa + (size_t)t * stride + c * (KCW * 4), KCW, r);
 					a0[0] += r[0];
 					a0[1] += r[1];
 				}
@@ -612,7 +1043,8 @@ static void lin_run_chunked(const lin_t *L, const int16_t *qa, int stride, const
 			const int32_t *ar = acc + (size_t)(t - tb) * o;
 			float *orow = out + (size_t)t * o;
 			for (j = 0; j < o; j++)
-				orow[j] = i2f_scaled(ar[j] - 128 * sm[t], e) * L->sw[j] + L->bias[j];
+				orow[j] = L->rq ? fx_out(ar[j] - 128 * sm[t], e, L->rq + 2 * j)
+						: i2f_scaled(ar[j] - 128 * sm[t], e) * L->sw[j] + L->bias[j];
 		}
 	}
 }
@@ -627,26 +1059,43 @@ static void lin_run(const lin_t *L, const int16_t *qa, int stride, const float *
 	}
 	for (tb = 0; tb < T; tb += TB) {
 		int te = tb + TB < T ? tb + TB : T;
+		int32_t *il = il_buf((size_t)((te - tb) / 2) * 4 * n4);
+		for (t = tb; t + 1 < te; t += 2)
+			il_pair(qa + (size_t)t * stride, qa + (size_t)(t + 1) * stride, n4,
+				il + (size_t)((t - tb) >> 1) * 4 * n4);
 		for (j = 0; j < o; j += 2) {
 			const uint32_t *w0 = L->w + (size_t)j * n4, *w1 = w0 + n4;
 			float sw0 = L->sw[j], sw1 = L->sw[j + 1], b0 = L->bias[j], b1 = L->bias[j + 1];
+			const uint32_t *rq = L->rq ? L->rq + 2 * j : NULL;
 			for (t = tb; t + 1 < te; t += 2) {
 				int32_t r[4];
 				int ea = exp_of(sc[t]), eb = exp_of(sc[t + 1]);
 				float *o0 = out + (size_t)t * o + j, *o1 = o0 + o;
-				dot_w22(w0, w1, qa + (size_t)t * stride, qa + (size_t)(t + 1) * stride, n4, r);
-				o0[0] = i2f_scaled(r[0] - 128 * sm[t], ea) * sw0 + b0;
-				o0[1] = i2f_scaled(r[1] - 128 * sm[t], ea) * sw1 + b1;
-				o1[0] = i2f_scaled(r[2] - 128 * sm[t + 1], eb) * sw0 + b0;
-				o1[1] = i2f_scaled(r[3] - 128 * sm[t + 1], eb) * sw1 + b1;
+				moonstt_k22(w0, w1, il + (size_t)((t - tb) >> 1) * 4 * n4, n4, r);
+				if (rq) {
+					o0[0] = fx_out(r[0] - 128 * sm[t], ea, rq);
+					o0[1] = fx_out(r[1] - 128 * sm[t], ea, rq + 2);
+					o1[0] = fx_out(r[2] - 128 * sm[t + 1], eb, rq);
+					o1[1] = fx_out(r[3] - 128 * sm[t + 1], eb, rq + 2);
+				} else {
+					o0[0] = i2f_scaled(r[0] - 128 * sm[t], ea) * sw0 + b0;
+					o0[1] = i2f_scaled(r[1] - 128 * sm[t], ea) * sw1 + b1;
+					o1[0] = i2f_scaled(r[2] - 128 * sm[t + 1], eb) * sw0 + b0;
+					o1[1] = i2f_scaled(r[3] - 128 * sm[t + 1], eb) * sw1 + b1;
+				}
 			}
 			if (t < te) {
 				int32_t r[2];
 				int ea = exp_of(sc[t]);
 				float *o0 = out + (size_t)t * o + j;
-				dot_w12(w0, w1, qa + (size_t)t * stride, n4, r);
-				o0[0] = i2f_scaled(r[0] - 128 * sm[t], ea) * sw0 + b0;
-				o0[1] = i2f_scaled(r[1] - 128 * sm[t], ea) * sw1 + b1;
+				moonstt_k12(w0, w1, qa + (size_t)t * stride, n4, r);
+				if (rq) {
+					o0[0] = fx_out(r[0] - 128 * sm[t], ea, rq);
+					o0[1] = fx_out(r[1] - 128 * sm[t], ea, rq + 2);
+				} else {
+					o0[0] = i2f_scaled(r[0] - 128 * sm[t], ea) * sw0 + b0;
+					o0[1] = i2f_scaled(r[1] - 128 * sm[t], ea) * sw1 + b1;
+				}
 			}
 		}
 	}
@@ -743,21 +1192,40 @@ static void attend_blk(const moonstt *m, const float *q, int B, const kv_t *kv, 
 		}
 		for (j = 0; j < T; j++) {
 			const int16_t *kr = kv->K + ((size_t)h * T + j) * HD;
-			for (b = 0; b < B; b++) {
-				int32_t a = dot16(qq[b], kr, HD);
-				acc[(size_t)b * T + j] = a;
-				if (a > mx[b])
-					mx[b] = a;
+			if (j + 1 < T) { /* two keys x two queries per kernel call */
+				const int16_t *kr1 = kr + HD;
+				for (b = 0; b + 1 < B; b += 2) {
+					int32_t r[4];
+					moonstt_d22(qq[b], qq[b + 1], kr, kr1, HD / 2, r);
+					acc[(size_t)b * T + j] = r[0];
+					acc[(size_t)b * T + j + 1] = r[1];
+					acc[(size_t)(b + 1) * T + j] = r[2];
+					acc[(size_t)(b + 1) * T + j + 1] = r[3];
+				}
+				if (b < B) {
+					acc[(size_t)b * T + j] = dot16(qq[b], kr, HD);
+					acc[(size_t)b * T + j + 1] = dot16(qq[b], kr1, HD);
+				}
+				j++;
+			} else {
+				for (b = 0; b < B; b++)
+					acc[(size_t)b * T + j] = dot16(qq[b], kr, HD);
 			}
+		}
+		for (b = 0; b < B; b++) {
+			const int32_t *ab = acc + (size_t)b * T;
+			for (j = 0; j < T; j++)
+				if (ab[j] > mx[b])
+					mx[b] = ab[j];
 		}
 		for (b = 0; b < B; b++) {
 			int32_t sume = 0, *ab = acc + (size_t)b * T;
 			int16_t *eb = e + (size_t)b * Tp;
 			float c = qs[b] * kv->ks[h] * (1.0f / 6.0f) * 256.0f; /* table index per unit of (mx-acc) */
 			int ex, sh;
-			int64_t cf;
+			int32_t cf; /* < 2^21: 32x32->64 multiply below */
 			float mant = frexpf(c, &ex); /* c = mant * 2^ex, mant in [0.5,1) */
-			cf = (int64_t)(mant * 2097152.0f);
+			cf = (int32_t)(mant * 2097152.0f);
 			sh = 21 - ex;
 			if (sh > 62)
 				sh = 62;
@@ -773,10 +1241,20 @@ static void attend_blk(const moonstt *m, const float *q, int B, const kv_t *kv, 
 				eb[T] = 0;
 			inv[b] = kv->vs[h] / (float)sume;
 		}
-		for (d = 0; d < HD; d++) {
-			const int16_t *vt = kv->VT + ((size_t)h * HD + d) * Tp;
-			for (b = 0; b < B; b++)
+		for (d = 0; d < HD; d += 2) { /* HD is even */
+			const int16_t *vt = kv->VT + ((size_t)h * HD + d) * Tp, *vt1 = vt + Tp;
+			for (b = 0; b + 1 < B; b += 2) {
+				int32_t r[4];
+				moonstt_d22(e + (size_t)b * Tp, e + (size_t)(b + 1) * Tp, vt, vt1, Tp / 2, r);
+				out[(size_t)b * D + h * HD + d] = (float)r[0] * inv[b];
+				out[(size_t)b * D + h * HD + d + 1] = (float)r[1] * inv[b];
+				out[(size_t)(b + 1) * D + h * HD + d] = (float)r[2] * inv[b + 1];
+				out[(size_t)(b + 1) * D + h * HD + d + 1] = (float)r[3] * inv[b + 1];
+			}
+			if (b < B) {
 				out[(size_t)b * D + h * HD + d] = (float)dot16(e + (size_t)b * Tp, vt, Tp) * inv[b];
+				out[(size_t)b * D + h * HD + d + 1] = (float)dot16(e + (size_t)b * Tp, vt1, Tp) * inv[b];
+			}
 		}
 	}
 }
@@ -806,6 +1284,7 @@ static void encode(moonstt *m, const int16_t *pcm, int n, enc_t *E)
 	int16_t *a = calloc(padn, 2);
 	memcpy(a, pcm, (size_t)n * 2);
 	float *x1 = malloc((size_t)n1 * D * 4);
+	int16_t *tq = malloc((size_t)n1 * D * 2); /* tanh(conv1) in Q14 */
 	{
 		int32_t *pre = malloc((padn + 1) * 4), *wsm = malloc(n1 * 4);
 		float *wsc = malloc(n1 * 4);
@@ -819,9 +1298,20 @@ static void encode(moonstt *m, const int16_t *pcm, int n, enc_t *E)
 		}
 		{ TIC(c1); lin_run(&m->c1, a, 64, wsc, wsm, n1, x1); TOC(c1, P_C1); }
 		{
+			/* tanh in Q14 by table + linear interpolation, integer only */
 			TIC(c1t);
-			for (k = 0; k < N; k++)
-				x1[k] = tanh_fast(x1[k]);
+			for (k = 0; k < N; k++) {
+				int X = q_one(x1[k], 16, 1 << 22), v; /* x in Q16 */
+				if (X >= 327000)
+					v = 16384;
+				else if (X <= -327000)
+					v = -16384;
+				else {
+					int u = X + 5 * 65536, i0 = u >> 8, fr = u & 255;
+					v = tanh_q14[i0] + (((tanh_q14[i0 + 1] - tanh_q14[i0]) * fr + 128) >> 8);
+				}
+				tq[k] = (int16_t)v;
+			}
 			TOC(c1t, P_C1T);
 		}
 		free(pre);
@@ -829,52 +1319,80 @@ static void encode(moonstt *m, const int16_t *pcm, int n, enc_t *E)
 		free(wsc);
 	}
 	free(a);
-	/* group norm over everything (1 group): float partial sums, double totals */
-	{
-		TIC(gn);
-		double s = 0, s2 = 0;
-		float mean, r;
-		size_t N = (size_t)n1 * D;
-		for (t = 0; t < n1; t++) {
-			float p = 0;
-			for (j = 0; j < D; j++)
-				p += x1[(size_t)t * D + j];
-			s += p;
-		}
-		mean = (float)(s / N);
-		for (t = 0; t < n1; t++) {
-			float p = 0;
-			for (j = 0; j < D; j++) {
-				float d = x1[(size_t)t * D + j] - mean;
-				p += d * d;
-			}
-			s2 += p;
-		}
-		r = 1.0f / sqrtf((float)(s2 / N) + 1e-5f);
-		for (t = 0; t < n1; t++)
-			for (j = 0; j < D; j++)
-				x1[(size_t)t * D + j] = (x1[(size_t)t * D + j] - mean) * r * m->gn_w[j] + m->gn_b[j];
-		TOC(gn, P_GN);
-	}
-	/* conv2: one global scale, rows are 7 consecutive frames */
+	free(x1);
 	{
 		size_t N = (size_t)n1 * D, k;
 		int16_t *q = malloc(N * 2);
 		int32_t *fs = calloc(n1, 4), *sm = malloc(n2 * 4);
 		float sc, *scs = malloc(n2 * 4), *x2 = malloc((size_t)n2 * 2 * D * 4);
-		int32_t dummy;
+		int32_t dummy, *fsl, *sml;
+		int16_t *ql;
+		float *scl;
 		uint32_t mxb = 0x00800000u;
 		int kq;
-		TIC(c2q);
-		for (k = 0; k < N; k++) {
-			uint32_t u = fbits(x1[k]) & 0x7fffffffu;
-			if (u > mxb)
-				mxb = u;
+		double c2q;
+		/* Group norm (one group) on the Q14 tanh output, then conv2's global
+		 * 11-bit input quantisation, in integers: exact sums, the norm folded
+		 * into a per-channel y = t * G[c] + B[c] (G, B fixed point, computed
+		 * once in float). */
+		{
+			int64_t S = 0, S2 = 0, ymax = 0;
+			int32_t Gq[D], kg, sh;
+			int64_t Bq[D];
+			float mean, var, r, G[D], B[D];
+			uint32_t gm = 0x00800000u;
+			TIC(gn);
+			for (k = 0; k < N; k++) {
+				int32_t v = tq[k];
+				S += v;
+				S2 += v * v;
+			}
+			mean = (float)S / (float)N * (1.0f / 16384.0f);
+			var = (float)S2 / (float)N * (1.0f / 268435456.0f) - mean * mean;
+			if (var < 0)
+				var = 0;
+			r = 1.0f / sqrtf(var + 1e-5f);
+			for (j = 0; j < D; j++) {
+				uint32_t u;
+				G[j] = r * m->gn_w[j];
+				B[j] = m->gn_b[j] - mean * G[j];
+				u = fbits(G[j]) & 0x7fffffffu;
+				if (u > gm)
+					gm = u;
+			}
+			kg = pow2_k(gm, 15); /* |G| * 2^kg < 2^15 */
+			for (j = 0; j < D; j++) {
+				Gq[j] = q_one(G[j], kg, 32767);
+				Bq[j] = (int64_t)(B[j] * pow2f(kg + 14) + (B[j] >= 0 ? 0.5f : -0.5f)); /* B * 2^(kg+14) */
+			}
+			/* y = t * Gq + Bq at scale 2^-(kg+14) */
+			for (t = 0; t < n1; t++)
+				for (j = 0; j < D; j++) {
+					int64_t y = (int64_t)tq[(size_t)t * D + j] * Gq[j] + Bq[j];
+					if (y < 0)
+						y = -y;
+					if (y > ymax)
+						ymax = y;
+				}
+			TOC(gn, P_GN);
+			c2q = now();
+			sh = bitlen64((uint64_t)ymax) - 11; /* max |q| in [1024, 2047] */
+			if (sh < 1)
+				sh = 1;
+			for (t = 0; t < n1; t++)
+				for (j = 0; j < D; j++) {
+					int64_t y = (int64_t)tq[(size_t)t * D + j] * Gq[j] + Bq[j];
+					int v = (int)((y + ((int64_t)1 << (sh - 1))) >> sh);
+					if (v > 2047)
+						v = 2047;
+					if (v < -2047)
+						v = -2047;
+					q[(size_t)t * D + j] = (int16_t)v;
+				}
+			kq = kg + 14 - sh;
+			sc = pow2f(-kq);
 		}
-		kq = pow2_k(mxb, 11);
-		sc = pow2f(-kq);
-		for (k = 0; k < N; k++)
-			q[k] = (int16_t)q_one(x1[k], kq, 2047);
+		free(tq);
 		for (t = 0; t < n1; t++)
 			for (j = 0; j < D; j++)
 				fs[t] += q[(size_t)t * D + j];
@@ -896,7 +1414,6 @@ static void encode(moonstt *m, const int16_t *pcm, int n, enc_t *E)
 		free(fs);
 		free(sm);
 		free(scs);
-		free(x1);
 		(void)dummy;
 		/* conv3 */
 		N = (size_t)n2 * 2 * D;
@@ -912,21 +1429,57 @@ static void encode(moonstt *m, const int16_t *pcm, int n, enc_t *E)
 			if (u > mxb)
 				mxb = u;
 		}
+		/* The conv3 input is spiky (GELU outputs from ~0.1 up to >100 within
+		 * one utterance), so one 11-bit global scale leaves most values at 1-2
+		 * steps and costs ~9 dB of encoder fidelity.  Quantise in two passes:
+		 * a coarse 11-bit part and the residual at 2^-11 of that step, then run
+		 * conv3 on both (about 5% more encoder work). */
 		kq = pow2_k(mxb, 11);
 		sc = pow2f(-kq);
-		for (k = 0; k < N; k++)
-			q[k] = (int16_t)q_one(x2[k], kq, 2047);
+		ql = malloc(N * 2);
+		fsl = calloc(n2, 4);
+		for (k = 0; k < N; k++) {
+			int X = q_one(x2[k], kq + 11, 1 << 24), hq = (X + 1024) >> 11, lq;
+			if (hq > 2047)
+				hq = 2047;
+			if (hq < -2047)
+				hq = -2047;
+			lq = X - hq * 2048;
+			if (lq > 2047)
+				lq = 2047;
+			if (lq < -2047)
+				lq = -2047;
+			q[k] = (int16_t)hq;
+			ql[k] = (int16_t)lq;
+		}
 		for (t = 0; t < n2; t++)
-			for (j = 0; j < 2 * D; j++)
+			for (j = 0; j < 2 * D; j++) {
 				fs[t] += q[(size_t)t * 2 * D + j];
+				fsl[t] += ql[(size_t)t * 2 * D + j];
+			}
+		sml = malloc(n3 * 4);
+		scl = malloc(n3 * 4);
 		for (t = 0; t < n3; t++) {
 			sm[t] = fs[2 * t] + fs[2 * t + 1] + fs[2 * t + 2];
+			sml[t] = fsl[2 * t] + fsl[2 * t + 1] + fsl[2 * t + 2];
 			scs[t] = sc;
+			scl[t] = pow2f(-kq - 11);
 		}
 		TOC(c3q, P_C3Q);
-		{ TIC(c3); lin_run(&m->c3, q, 2 * 2 * D, scs, sm, n3, E->x); TOC(c3, P_C3); }
-		for (k = 0; k < (size_t)n3 * D; k++)
-			E->x[k] = gelu(E->x[k]);
+		{
+			float *xr = malloc((size_t)n3 * D * 4);
+			TIC(c3);
+			lin_run(&m->c3, q, 2 * 2 * D, scs, sm, n3, E->x);
+			lin_run(&m->c3nb, ql, 2 * 2 * D, scl, sml, n3, xr);
+			TOC(c3, P_C3);
+			for (k = 0; k < (size_t)n3 * D; k++)
+				E->x[k] = gelu(E->x[k] + xr[k]);
+			free(xr);
+		}
+		free(ql);
+		free(fsl);
+		free(sml);
+		free(scl);
 		free(q);
 		free(fs);
 		free(sm);
@@ -950,8 +1503,7 @@ static void encode(moonstt *m, const int16_t *pcm, int n, enc_t *E)
 			const layer_t *Y = &m->enc[l];
 			TIC(a0);
 			for (t = 0; t < T; t++) {
-				layernorm(E->x + (size_t)t * D, Y->ln1, h + (size_t)t * D, D);
-				quant(h + (size_t)t * D, D, qa + (size_t)t * D, &sc[t], &sm[t]);
+				ln_quant(E->x + (size_t)t * D, Y->ln1, qa + (size_t)t * D, &sc[t], &sm[t]);
 			}
 			TOC(a0, P_ENC_ELT);
 			TIC(a1);
@@ -985,8 +1537,7 @@ static void encode(moonstt *m, const int16_t *pcm, int n, enc_t *E)
 				float *xr = E->x + (size_t)t * D, *hr = h + (size_t)t * D;
 				for (k = 0; k < D; k++)
 					xr[k] += hr[k];
-				layernorm(xr, Y->ln2, hr, D);
-				quant(hr, D, qa + (size_t)t * D, &sc[t], &sm[t]);
+				ln_quant(xr, Y->ln2, qa + (size_t)t * D, &sc[t], &sm[t]);
 			}
 			TOC(a6, P_ENC_ELT);
 			TIC(a7);
@@ -1060,8 +1611,7 @@ static int dec_step(moonstt *m, dec_t *S, int tok, int pos, int16_t *ebuf)
 	for (l = 0; l < NL; l++) {
 		const layer_t *Y = &m->dec[l];
 		TIC(a0);
-		layernorm(x, Y->ln1, h, D);
-		quant(h, D, qa, &sc, &sm);
+		ln_quant(x, Y->ln1, qa, &sc, &sm);
 		TOC(a0, P_DEC_ELT);
 		TIC(a1);
 		lin_run(&Y->q, qa, D, &sc, &sm, 1, q);
@@ -1108,8 +1658,7 @@ static int dec_step(moonstt *m, dec_t *S, int tok, int pos, int16_t *ebuf)
 			x[i] += h[i];
 		/* cross attention */
 		TIC(a5);
-		layernorm(x, Y->ln2, h, D);
-		quant(h, D, qa, &sc, &sm);
+		ln_quant(x, Y->ln2, qa, &sc, &sm);
 		TOC(a5, P_DEC_ELT);
 		TIC(a6);
 		lin_run(&Y->cq, qa, D, &sc, &sm, 1, q);
@@ -1127,8 +1676,7 @@ static int dec_step(moonstt *m, dec_t *S, int tok, int pos, int16_t *ebuf)
 			x[i] += h[i];
 		/* MLP (SwiGLU) */
 		TIC(a10);
-		layernorm(x, Y->ln3, h, D);
-		quant(h, D, qa, &sc, &sm);
+		ln_quant(x, Y->ln3, qa, &sc, &sm);
 		TOC(a10, P_DEC_ELT);
 		TIC(a11);
 		lin_run(&Y->fc1, qa, D, &sc, &sm, 1, ff);
@@ -1147,15 +1695,14 @@ static int dec_step(moonstt *m, dec_t *S, int tok, int pos, int16_t *ebuf)
 	/* head */
 	{
 		TIC(a14);
-		layernorm(x, m->dec_ln, h, D);
-		quant(h, D, qa, &sc, &sm);
+		ln_quant(x, m->dec_ln, qa, &sc, &sm);
 		best = 0;
 		bestv = -1e30f;
 		for (j = 0; j < m->n_lm; j += 2) {
 			int32_t r[2];
 			int j0 = m->lm_ids[j], j1 = m->lm_ids[j + 1];
 			float v0, v1;
-			dot_w12(m->emb.w + (size_t)j0 * (D / 4), m->emb.w + (size_t)j1 * (D / 4), qa, D / 4, r);
+			moonstt_k12(m->emb.w + (size_t)j0 * (D / 4), m->emb.w + (size_t)j1 * (D / 4), qa, D / 4, r);
 			v0 = (float)(r[0] - 128 * sm) * m->emb.sw[j0];
 			v1 = (float)(r[1] - 128 * sm) * m->emb.sw[j1];
 			if (v0 > bestv) {

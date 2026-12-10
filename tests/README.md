@@ -11,3 +11,12 @@ make -C .. test                                                  # compare the i
 
 The int8 engine matches the reference exactly on most clips; a near-tie word
 can differ, so the test only fails when more than two clips differ.
+
+For a finer signal than transcripts, compare the encoder output with the float
+model's (SNR in dB; any quantisation change shows up here):
+
+```sh
+python3 mkencref.py UsefulSensors/moonshine-tiny clips        # writes clips/*.enc
+python3 encsnr.py ../src/moonstt ../model clips              # mean ~31 dB at the time of writing
+MOONSTT_RUN=qemu-arm python3 encsnr.py ../src/moonstt ../model clips   # the armel build
+```

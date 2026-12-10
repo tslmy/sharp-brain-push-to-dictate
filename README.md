@@ -14,8 +14,9 @@ on the device (i.MX28, ARM926EJ-S, no FPU/NEON, 128 MB RAM) with
 
 Interactive explainer: <https://tslmy.github.io/sharp-brain-push-to-dictate/> (GitHub Pages, from `docs/`).
 
-Speed is the catch: about **5x real time** (a 5 s sentence takes ~25 s). It is
-for note-taking, not live captions.
+Speed is the catch: about **4x real time** on a PW-SA3 (PW-SH3 board support) at its full 454 MHz (a 5 s
+sentence takes ~20 s), 1.34x faster than the earlier engine (see
+[Performance](#performance-pw-sh3)). It is for note-taking, not live captions.
 
 ## Requirements
 
@@ -113,24 +114,50 @@ rebuilt `.dtb` next to the kernel and set `fdt_file=` (keep a copy of the old on
 
 ## Performance (PW-SH3)
 
-| Clip | Real-time factor |
-|---|---|
-| 2 s | ~4.8 |
-| 4-6 s | ~5.0-5.3 |
-| 8 s, with pauses squeezed | ~5.5 |
+Measured December 2026 on a PW-SA3 running the PW-SH3 board support, at 454 MHz: both engines built from the same tree, run
+back to back on the same device, 3 runs per clip, median wall time (start to
+text). Four clips are synthesized speech, the fifth is the JFK sample from
+whisper.cpp.
 
-The engine matches the Hugging Face float reference token-for-token on most test
-clips (one near-tie word can differ). Per-stage timings: `moonstt -v`.
+| Clip (after trimming) | Earlier engine | Current engine | Speed-up |
+|---|---|---|---|
+| 1.82 s | 9.7 s (RTF 5.3) | 7.1 s (RTF 3.9) | 1.37x |
+| 3.02 s | 15.5 s (RTF 5.1) | 11.9 s (RTF 3.9) | 1.30x |
+| 4.96 s | 26.4 s (RTF 5.3) | 20.1 s (RTF 4.1) | 1.31x |
+| 7.74 s | 43.5 s (RTF 5.6) | 32.8 s (RTF 4.2) | 1.33x |
+| 8.78 s (JFK) | 47.4 s (RTF 5.4) | 34.4 s (RTF 3.9) | 1.37x |
+| all five | 142.5 s | 106.3 s | **1.34x** |
+
+`tools/perf/`, the PC cycle model, had predicted 1.47x.
+
+**Check your CPU clock.** If `/proc/cpuinfo` shows about 120 BogoMIPS instead of
+about 226, the CPU is at 240 MHz and everything runs ~1.8x slower. This happens
+when Linux is started from a Windows CE boot-menu U-Boot that leaves the clock
+where CE set it. The fix belongs in the bootloader: set 454 MHz, with HCLK at
+CPU/3, before booting Linux.
+
+On the device the current engine also fixed two transcripts that the earlier
+one got wrong ("please, please"; "And to my fellow America"). On 8 real speech
+clips on a PC, the word error rate is the float model's (5.1%; the earlier
+engine had 8.8%), and the encoder output is ~31 dB from the float model's
+(earlier: ~17 dB). Per-stage timings: `moonstt -v`.
 
 ## How it works
 
 - Weights: int8 per output row, offset-binary, packed so `x & 0x00ff00ff` feeds
   ARMv5TE `SMLABB/SMLATT` directly (`tools/convert.py`).
 - Activations: int16, dynamic power-of-two scale; attention scores and `P*V` are
-  integer; GELU / tanh / exp are table lookups. Layer norm, rotary and residuals
-  are still soft-float.
-- Matrix kernels do 2 weight rows x 2 frames per pass (~230 MMAC/s in cache,
-  ~140 on real data). K-chunked tiling keeps the 16 KB data cache hot.
+  integer; GELU / tanh / exp are table lookups. Layer norm (fused with the
+  activation quantisation), group norm and the scaling of matrix outputs are
+  integer too; rotary and residual adds are still soft-float.
+- Matrix kernels are hand-scheduled ARMv5TE assembly: 2 weight rows x 2 frames
+  per pass with the two frames' activations interleaved, all in registers, and
+  independent accumulators interleaved so no `SMLAxy` waits for the previous
+  one (~1.75 cycles per multiply-accumulate in cache by the pipeline model; the
+  compiled C loop was ~2.9). K-chunked tiling keeps the 16 KB data cache hot.
+- The conv3 input (spiky GELU outputs, ~0.1 to >100 in one utterance) is
+  quantised in two passes, a coarse 11-bit part plus the residual, so small
+  values are not lost to one global scale.
 - Output vocabulary is limited to ASCII tokens.
 - `pld` prefetch and `ldm` bursts were measured and are *slower* on the ARM926.
 
@@ -151,6 +178,7 @@ clips (one near-tie word can differ). Per-stage timings: `moonstt -v`.
 ```sh
 make host test          # needs reference transcripts: see tests/README.md
 tools/build-model.sh    # re-download and re-convert the weights
+tools/perf/             # estimate ARM926 speed from a PC (see its README)
 ```
 
 Layout: `src/` (engine + daemon), `tools/` (model conversion), `init/` (SysV,
