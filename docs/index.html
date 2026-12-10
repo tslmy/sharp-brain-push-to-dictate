@@ -14,22 +14,22 @@
 <article>
 <h1>Hold-to-talk dictation on an electronic dictionary</h1>
 <div class="prose">
-<p class="lede"><em>How a small speech-to-text program, <code>moonstt</code>, runs on a SHARP Brain: hold HOME, speak, let go, and your words appear where you were typing. Nothing goes to the internet. Then: how I made it about 1.5× faster, and why it got more accurate on the way.</em></p>
+<p class="lede"><em>How a 27-million-parameter speech model, <code>moonstt</code>, runs on a SHARP Brain: hold HOME, speak, let go, and the words appear at the cursor. Nothing leaves the device. Then: how I made it about 1.5× faster, and why it got more accurate on the way.</em></p>
 
-<p class="reading-guide">The figures are live: click the stages, drag the sliders, press play on the animations, hold the HOME button. Every number says where it came from: measured on the device, or estimated on a PC. The small numbered notes in the margin give extra detail; on a phone, tap the number to open one.</p>
+<p class="reading-guide">The figures are live: click the stages, drag the sliders, play the animations, hold the HOME button. Every number says whether it was measured on the device or estimated on a PC. Margin notes explain hardware terms the first time they come up and link to further reading; on a phone, tap the number to open one.</p>
 
-<p>SHARP Brain is a line of Japanese electronic dictionaries. Inside, each one is a small computer with an ARM chip, and the <a href="https://github.com/brain-hackers/buildbrain">Brainux</a> project runs Linux on them. I taught one of them, a PW-SA3, to take dictation. You hold <strong>HOME</strong>, speak, and let go. A red pill appears at the top of the screen while you talk. It turns amber while the device thinks, and then the text is typed where your cursor is.<span class="sidenote-wrap"><label for="s1" class="sn-num"></label><input type="checkbox" id="s1" class="sn-toggle"><span class="sidenote">“Typed” is literal. The program pretends to be a keyboard and presses the keys, so any app that accepts typing accepts dictation.</span></span></p>
+<p>SHARP Brain is a line of Japanese electronic dictionaries. Inside, they are small ARM computers, and the <a href="https://github.com/brain-hackers/buildbrain">Brainux</a> project runs Linux on them. I taught one of them, a PW-SA3, to take dictation: hold <strong>HOME</strong>, speak, release. A red pill appears at the top of the screen while you talk. It turns amber while the device thinks, and then the text is typed where your cursor is.<span class="sidenote-wrap"><label for="s1" class="sn-num"></label><input type="checkbox" id="s1" class="sn-toggle"><span class="sidenote">“Typed” is literal. The daemon presses keys on a virtual keyboard, so any program that accepts typing accepts dictation.</span></span></p>
 
-<p>The first version worked, but it was slow. A 5-second sentence took about 25 seconds. Sections 1 to 4 explain how the program works. Sections 5 to 9 are the second round: finding where the time went, and three changes that cut it.</p>
+<p>The first version worked, but it was slow. A 5-second sentence took about 25 seconds. Sections 1 to 4 explain how the engine works. Sections 5 to 9 are the second pass: where the time actually went, and three changes that cut it.</p>
 
 <div class="tw"><table class="roadmap">
 <thead><tr><th>Part</th><th>Idea</th><th>What it fixes</th></tr></thead>
 <tbody>
-<tr><td><a href="#model">Model</a> and <a href="#int8">small weights</a></td><td>A small speech model, with its numbers squeezed to fit the chip</td><td>Makes the model fit in memory and run without decimal-point hardware</td></tr>
-<tr><td><a href="#where">Where the time goes</a></td><td>Count the chip's clock ticks on a PC</td><td>No more guessing which part is slow</td></tr>
-<tr><td><a href="#kernel">Step 1</a></td><td>Reorder the busiest loop by hand</td><td>The chip spent 1 tick in 5 waiting on itself</td></tr>
-<tr><td><a href="#softfloat">Step 2</a></td><td>Replace decimal-point maths with whole numbers</td><td>Each decimal-point sum cost 40 to 150 ticks</td></tr>
-<tr><td><a href="#outlier">Step 3</a></td><td>Round one jumpy layer in two passes</td><td>Small values were rounded to zero, costing accuracy</td></tr>
+<tr><td><a href="#model">Model</a> and <a href="#int8">int8 weights</a></td><td>Moonshine Tiny, quantized to 8-bit integers and packed for a 16-bit multiplier</td><td>Fits the model in RAM and the arithmetic in integers</td></tr>
+<tr><td><a href="#where">Where the time goes</a></td><td>Count cycles on a PC with a model of the ARM926</td><td>No more guessing which part is slow</td></tr>
+<tr><td><a href="#kernel">Step 1</a></td><td>Instruction scheduling: reorder the matrix loop by hand</td><td>The compiled loop spent 1 cycle in 5 stalled</td></tr>
+<tr><td><a href="#softfloat">Step 2</a></td><td>Fixed-point arithmetic and lookup tables instead of software float</td><td>Every float operation is a 40–150-cycle library call</td></tr>
+<tr><td><a href="#outlier">Step 3</a></td><td>Quantize one spiky layer in two passes</td><td>Small values rounded to zero, costing accuracy</td></tr>
 </tbody></table></div>
 
 <nav class="toc" aria-label="Contents">
@@ -38,14 +38,14 @@
 <li><a href="#hardware">Why this is hard</a></li>
 <li><a href="#model">Choosing a model</a></li>
 <li><a href="#pipeline">The pipeline</a></li>
-<li><a href="#int8">Squeezing the weights, and a trick for the multiplier</a></li>
+<li><a href="#int8">Quantizing the weights, and packing them for the multiplier</a></li>
 <li><a href="#where">Where the time goes</a></li>
-<li><a href="#kernel">Step 1: a loop that never waits</a></li>
-<li><a href="#softfloat">Step 2: fewer decimal-point sums</a></li>
-<li><a href="#outlier">Step 3: the big values that ate the accuracy</a></li>
+<li><a href="#kernel">Step 1: a matrix loop that never waits</a></li>
+<li><a href="#softfloat">Step 2: fewer software floats</a></li>
+<li><a href="#outlier">Step 3: the outlier that ate the accuracy</a></li>
 <li><a href="#stock">Taking stock</a></li>
 <li><a href="#failed">Things that did not help</a></li>
-<li><a href="#daemon">The hold-to-talk program</a></li>
+<li><a href="#daemon">The hold-to-talk daemon</a></li>
 <li><a href="#install">Installing it</a></li>
 <li><a href="#limits">What the numbers do and do not show</a></li>
 </ol>
@@ -53,225 +53,219 @@
 
 <section id="hardware">
 <h2>1. Why this is hard</h2>
-<p>Speech recognition usually runs on a phone's chip, or on a graphics card in a data centre. Those chips have two helpers that the Brain lacks, and no SHARP Brain model has either of them:</p>
-<ul>
-<li><strong>An FPU</strong> (floating-point unit): hardware for numbers with a decimal point, like 0.37. Without it, every such sum is done by a small program, step by step, like long division on paper.</li>
-<li><strong>NEON</strong> (or SIMD in general): hardware that does 8 or 16 sums at once. Without it, the chip does one at a time.</li>
-</ul>
+<p>Speech recognition usually runs on a phone-class CPU or a GPU. Those have two pieces of hardware that no SHARP Brain has: a floating-point unit and a SIMD unit.<span class="sidenote-wrap"><label for="s2" class="sn-num"></label><input type="checkbox" id="s2" class="sn-toggle"><span class="sidenote">A <a href="https://en.wikipedia.org/wiki/Floating-point_unit">floating-point unit (FPU)</a> does arithmetic on numbers with a fractional part (<code>float</code>, <code>double</code>) in hardware. Without one, the compiler calls a library routine that does it with integer instructions, which is called <em>soft-float</em>. A <a href="https://en.wikipedia.org/wiki/Single_instruction,_multiple_data">SIMD</a> unit applies one instruction to several numbers at once; ARM's is called NEON, and it can do 16 8-bit multiplications per instruction.</span></span></p>
 <div class="tw"><table>
 <thead><tr><th>Part</th><th>What it means here</th></tr></thead>
 <tbody>
-<tr><td>i.MX28 chip, ARM926EJ-S core at ~454 MHz</td><td>It ticks 454 million times a second and does at most one instruction per tick, in order</td></tr>
-<tr><td>No FPU</td><td>A sum with decimals costs 40 to 150 ticks instead of 1</td></tr>
-<tr><td>No NEON</td><td>One number at a time, apart from one handy multiply instruction (section 4)</td></tr>
-<tr><td>16 KB data cache</td><td>A tiny, fast notepad next to the chip. Anything not on it comes from main memory, which takes about 70 ticks</td></tr>
-<tr><td>128 MB of memory</td><td>The model has to fit beside Linux and everything else; it needs about 64 MB free</td></tr>
-<tr><td>A 27-million-number model</td><td>Each second of audio needs about 450 million multiplications</td></tr>
+<tr><td>i.MX28, ARM926EJ-S core at ~454 MHz, ARMv5TE</td><td>At most one instruction per clock cycle, in order<span class="sidenote-wrap"><label for="s3" class="sn-num"></label><input type="checkbox" id="s3" class="sn-toggle"><span class="sidenote">A <em>cycle</em> is one tick of the CPU's clock: 454 million per second here. Everything below is counted in cycles. ARMv5TE is the version of the ARM instruction set this core implements; it matters in section 4.</span></span></td></tr>
+<tr><td>No FPU</td><td>Every <code>float</code> operation is a software routine of 40–150 cycles</td></tr>
+<tr><td>No SIMD, no NEON</td><td>One number at a time, apart from a few 16-bit multiply-accumulate instructions</td></tr>
+<tr><td>16 KB data cache</td><td>The working set has to be tiny, or the CPU waits for memory<span class="sidenote-wrap"><label for="s4" class="sn-num"></label><input type="checkbox" id="s4" class="sn-toggle"><span class="sidenote">A <a href="https://en.wikipedia.org/wiki/CPU_cache">cache</a> is a small, fast memory next to the CPU that keeps recently used data. Reading from it takes a cycle or two. A <em>cache miss</em> means the data has to come from main memory, which here costs roughly 70 cycles.</span></span></td></tr>
+<tr><td>128 MB of RAM</td><td>The model is memory-mapped; it needs about 64 MB free and 28 MB of storage</td></tr>
+<tr><td>A 27M-parameter model</td><td>Each second of audio costs about 450 million multiply-adds</td></tr>
 </tbody></table></div>
-<p>So the whole project is one question, asked again and again: <em>what can I do with whole numbers, a tiny notepad and one clever multiply instruction?</em></p>
+<p>So the whole project is one question asked many times: <em>what can I do with integers, a small cache and a multiplier that takes two 16-bit halves?</em></p>
 </section>
 
 <section id="model">
 <h2>2. Choosing a model</h2>
-<p>A speech model is a long recipe of multiplications and additions, with millions of fixed numbers, called <em>weights</em>, that it learned from hours of recorded speech. Sound goes in; the recipe turns it into text.</p>
-<p>I use <a href="https://huggingface.co/UsefulSensors/moonshine-tiny">Moonshine Tiny</a> (by Useful Sensors, MIT licence).<span class="sidenote-wrap"><label for="s2" class="sn-num"></label><input type="checkbox" id="s2" class="sn-toggle"><span class="sidenote">Jeffries et al., 2024, <a href="https://arxiv.org/abs/2410.15608">“Moonshine: Speech Recognition for Live Transcription and Voice Commands”</a>.</span></span> It has 27 million weights and understands English only. It has two halves. The <em>encoder</em> listens to the whole clip and writes a summary of it. The <em>decoder</em> reads that summary and writes the text, one word-piece at a time. Each half has 6 layers. I pin the weights to one exact download, and <code>tools/convert.py</code> turns them into one 27.5 MB file for the device.</p>
-<p>I looked at two other models and put them aside. These figures are notes from that comparison, not careful benchmarks:</p>
+<p>I use <a href="https://huggingface.co/UsefulSensors/moonshine-tiny">Moonshine Tiny</a> (Useful Sensors, MIT licence).<span class="sidenote-wrap"><label for="s5" class="sn-num"></label><input type="checkbox" id="s5" class="sn-toggle"><span class="sidenote">Jeffries et al., 2024, <a href="https://arxiv.org/abs/2410.15608">“Moonshine: Speech Recognition for Live Transcription and Voice Commands”</a>.</span></span> It has 27M parameters and handles English only. It is an encoder-decoder Transformer with 6 layers on each side, width 288 and 8 attention heads.<span class="sidenote-wrap"><label for="s6" class="sn-num"></label><input type="checkbox" id="s6" class="sn-toggle"><span class="sidenote">The <em>encoder</em> reads the whole clip and turns it into a sequence of 288-number vectors, one per ~24 ms frame. The <em>decoder</em> then writes the transcript one token (a word or word piece) at a time, looking at the encoder's output and at the tokens it has already written. See Vaswani et al., 2017, <a href="https://arxiv.org/abs/1706.03762">“Attention Is All You Need”</a>.</span></span> The weights are pinned to one Hugging Face revision. <code>tools/convert.py</code> turns them into a single 27.5 MB <code>model.bin</code> plus a small tokenizer file.</p>
+<p>I looked at two alternatives and put them aside. These figures are notes from that comparison, not benchmarks:</p>
 <ul>
-<li><strong>Whistle (Cactus).</strong> An unusual design that needs only about 1.4× less work. Not enough of a gain to port something so different.</li>
-<li><strong>Moonshine v2 Tiny.</strong> About 1.3× <em>more</em> work than v1 Tiny. Slower, on a machine that is already too slow.</li>
+<li><strong>Whistle (Cactus).</strong> An unusual architecture with only about 1.4× fewer multiply-accumulates. That was not enough gain to justify porting something exotic.</li>
+<li><strong>Moonshine v2 Tiny.</strong> About 1.3× <em>more</em> compute than v1 Tiny. Slower, on a machine that is already the bottleneck.</li>
 </ul>
-<p>Moonshine v1 Tiny is also easy to port, because it is built only from common, well-understood parts: plain attention, GELU and layer norm.<span class="sidenote-wrap"><label for="s3" class="sn-num"></label><input type="checkbox" id="s3" class="sn-toggle"><span class="sidenote"><strong>Attention</strong> lets each moment of audio look at every other moment and decide which ones matter. It is mostly multiplications, which this chip can do. <strong>GELU</strong> is a gentle on/off switch for each number: big positive numbers pass, negative ones are squashed to near zero. It is a fixed curve, so it can be a lookup table instead of decimal maths. <strong>Layer norm</strong> rescales a list of numbers so their average is 0 and their spread is 1, so no layer gets numbers that are too big or too small. It needs one square root per list, which is cheap. Newer models use fancier pieces that would each need new code.</span></span> It also listens to raw audio directly. Most speech models first turn sound into a picture of its pitches, called a spectrogram, which costs more decimal maths; Moonshine's first three layers do that job with plain multiplications.</p>
+<p>Moonshine v1 Tiny is also friendly to a port. It is built only from standard parts: plain attention, GELU and layer norm.<span class="sidenote-wrap"><label for="s7" class="sn-num"></label><input type="checkbox" id="s7" class="sn-toggle"><span class="sidenote"><strong>Attention</strong> lets each frame weigh every other frame; it is mostly matrix multiplication, which the integer kernel handles. <strong><a href="https://arxiv.org/abs/1606.08415">GELU</a></strong> is a smooth activation function: it passes large positive values, squashes negative ones towards zero, and is a fixed curve, so a lookup table can replace it. <strong><a href="https://arxiv.org/abs/1607.06450">Layer norm</a></strong> rescales each vector to mean 0 and variance 1; it needs sums and one square root per vector. None of the three needs more than multiply-adds, sums, one square root and table lookups.</span></span> And a convolutional front end turns raw 16 kHz audio into frames, with no spectrogram step, so there is no FFT to port.</p>
 </section>
 
 <section id="pipeline">
 <h2>3. The pipeline</h2>
-<p>When you hold the key, the program records sound from the microphone. When you let go, it runs <code>moonstt</code> on that recording. Click a stage to see what it does.</p>
+<p>Hold the key and <code>arecord</code> records 44.1 kHz stereo from the codec. On release, the daemon runs <code>moonstt</code> on the WAV file. Click a stage.</p>
 <figure class="widget wide" data-w="pipe">
-<figcaption><strong><em>From microphone to typed text.</em></strong> Click or tab to a stage. The names in code font match the timers that <code>moonstt -v</code> prints.</figcaption>
+<figcaption><strong><em>From microphone to typed text.</em></strong> Click or tab to a stage. The names in code font match the profiler counters printed by <code>moonstt -v</code>.</figcaption>
 <noscript><p>This figure needs JavaScript.</p></noscript>
 </figure>
 </section>
 
 <section id="int8">
-<h2>4. Squeezing the weights, and a trick for the multiplier</h2>
-<p>Moonshine ships its 27 million weights as 32-bit decimal numbers (floats): 108 MB. That is too big, and the Brain has no FPU to do sums with them. So the first job is mine, not Moonshine's: <code>tools/convert.py</code> turns every weight into a small whole number.</p>
-<p>Here is how. Take one row of weights, find the biggest one (ignoring its sign), and call it 127. Every other weight in that row is rounded to the nearest whole number on the same ruler, from −127 to 127. The row keeps one decimal number, its <em>scale</em>, to turn the whole numbers back into real sizes at the end. Each weight now fits in one byte (8 bits, “int8”), so the model shrinks to 27.5 MB. The numbers flowing between layers, called <em>activations</em>, are kept as whole numbers too, in 16 bits.</p>
+<h2>4. Quantizing the weights, and packing them for the multiplier</h2>
+<p>Moonshine ships its weights as 32-bit floats: 108 MB, and every multiplication would be a soft-float call. So the engine uses <em>quantization</em>: it stores each weight as a small integer plus a shared scale factor, and does the arithmetic in integers.<span class="sidenote-wrap"><label for="s8" class="sn-num"></label><input type="checkbox" id="s8" class="sn-toggle"><span class="sidenote">For an overview, see Gholami et al., 2021, <a href="https://arxiv.org/abs/2103.13630">“A Survey of Quantization Methods for Efficient Neural Network Inference”</a>. Integer-only inference is described in Jacob et al., 2017, <a href="https://arxiv.org/abs/1712.05877">arXiv:1712.05877</a>.</span></span> That is my choice, made in <code>tools/convert.py</code>, not how the checkpoint is shipped.</p>
+<p>The scheme is <em>symmetric, per-row int8</em> quantization.<span class="sidenote-wrap"><label for="s9" class="sn-num"></label><input type="checkbox" id="s9" class="sn-toggle"><span class="sidenote">“Per-row” is what the literature calls per-channel quantization: one scale per output channel. See Krishnamoorthi, 2018, <a href="https://arxiv.org/abs/1806.08342">“Quantizing deep convolutional networks for efficient inference: A whitepaper”</a>.</span></span> Each row of every weight matrix gets one scale: its largest absolute value divided by 127. Weights are rounded to whole numbers from −127 to 127, which fit in one byte, so the model shrinks to 27.5 MB. The activations, the values flowing between layers, are quantized too, to 12-bit values held in 16-bit integers, with a power-of-two scale chosen per frame.</p>
 <figure class="widget wide" data-w="quant">
-<figcaption><strong><em>One row of eight weights, rounded to whole numbers.</em></strong> Drag the outlier slider to make one weight big, and watch the ruler stretch to fit it: every other weight gets rounded more roughly. The bits slider is a what-if; the real format uses 8 bits.</figcaption>
+<figcaption><strong><em>One row of eight weights, quantized.</em></strong> Move the outlier slider and watch the scale stretch to fit it: every other weight gets coarser. The bits slider is a what-if; the real format is 8-bit.</figcaption>
 <noscript><p>This figure needs JavaScript.</p></noscript>
 </figure>
-<p>Keep the outlier slider in mind. The same problem, one big value making all the small ones rough, comes back in Step 3.</p>
+<p>Keep the outlier slider in mind. The same problem, one big value making every small value coarse, comes back in Step 3, in the activations rather than the weights.</p>
 
-<h3>Feeding the multiplier</h3>
-<p>Now the model is mostly “multiply a weight by an activation, add it to a running total”, millions of times. The running total is called an <em>accumulator</em>. On a phone chip, NEON would do 16 of those byte-sized multiplications in one go. The Brain has no NEON. The plain way would be to fetch each weight byte on its own, then multiply: two instructions per weight, and fetching is slow.</p>
-<p>But I found that the Brain's chip does have one useful instruction. <code>SMLABB</code> takes the bottom half of one 32-bit register and the bottom half of another, multiplies them, and adds the result to an accumulator, all in one tick. <code>SMLATT</code> does the same with the top halves.<span class="sidenote-wrap"><label for="s4" class="sn-num"></label><input type="checkbox" id="s4" class="sn-toggle"><span class="sidenote">A <em>register</em> is one of the chip's 16 tiny boxes for numbers it is working on right now; each holds 32 bits. These instructions come with the ARMv5TE version of the ARM design, which the Brain's chip has.</span></span> So if two weights sit in the two halves of one register, and two activations in the two halves of another, two instructions do two multiplications. And each register is filled by one fetch.</p>
-<p>The catch: weights are bytes, and the instruction wants 16-bit halves. So <code>convert.py</code> repacks the weights to make one cheap step do the unpacking. It stores four weights in each 32-bit word, in a shuffled order (1st, 3rd, 2nd, 4th). Then one AND with the mask <code>0x00ff00ff</code>, which keeps bytes 0 and 2 and blanks bytes 1 and 3, puts the 1st and 2nd weights neatly into the two halves. Shift the word over by one byte and mask again, and the 3rd and 4th weights land in the halves. Press play:</p>
+<h3>Packing for the multiplier</h3>
+<p>Most of the model is now one operation repeated: multiply a weight by an activation and add the product to a running sum, the <em>accumulator</em>.<span class="sidenote-wrap"><label for="s10" class="sn-num"></label><input type="checkbox" id="s10" class="sn-toggle"><span class="sidenote">This is called a <a href="https://en.wikipedia.org/wiki/Multiply%E2%80%93accumulate_operation">multiply-accumulate (MAC)</a>. A dot product of two length-<em>n</em> vectors is <em>n</em> MACs into one accumulator. The accumulator lives in a <em>register</em>: one of the CPU's 16 named 32-bit slots (<code>r0</code> to <code>r15</code>) that instructions read and write directly. Anything not in a register has to be loaded from memory first. See <a href="https://en.wikipedia.org/wiki/Processor_register">processor register</a>.</span></span> A typical int8 engine on a phone does this with NEON, 16 bytes at a time. The Brain has no NEON. The straightforward fallback is to load each weight byte separately and multiply it: at least two instructions per weight, and loads are the slow part.</p>
+<p>But ARMv5TE has something useful: <code>SMLABB</code> multiplies the bottom 16-bit halves of two registers and adds the product to an accumulator, in one cycle. <code>SMLATT</code> does the same with the top halves.<span class="sidenote-wrap"><label for="s11" class="sn-num"></label><input type="checkbox" id="s11" class="sn-toggle"><span class="sidenote">The DSP extension of ARMv5TE: “signed multiply-accumulate, bottom × bottom” and “top × top”. They are documented under <code>SMLA&lt;x&gt;&lt;y&gt;</code> in the ARM Architecture Reference Manual.</span></span> So if two weights sit in the two halves of one register, and two activations in the halves of another, two instructions do two MACs. The activations are already 16-bit, so they load in pairs for free.</p>
+<p>The weights are bytes, though. To get them into 16-bit halves cheaply, <code>convert.py</code> repacks them. It stores four weights per 32-bit word in the byte order <code>k, k+2, k+1, k+3</code>. One <a href="https://en.wikipedia.org/wiki/Mask_(computing)">bit mask</a>, <code>x &amp; 0x00ff00ff</code>, then leaves weights <code>k</code> and <code>k+1</code> in the two halves. Shift right by 8 and mask again, and <code>k+2</code> and <code>k+3</code> land there. One load, two masks, four MACs:</p>
 <figure class="widget wide" data-w="masks">
-<figcaption><strong><em>Four weights, one fetch, two masks, four multiplications.</em></strong> Play the animation, or step through it. The coloured boxes are bytes; each colour is one weight.</figcaption>
+<figcaption><strong><em>Four weights, one load, two masks, four multiply-accumulates.</em></strong> Play the animation or step through it. Each colour is one weight byte.</figcaption>
 <noscript><p>This figure needs JavaScript.</p></noscript>
 </figure>
-<p>One more wrinkle. The weights are stored with 128 added, so each byte holds 1 to 255 and never goes negative; a negative byte would smear its sign into the byte next to it when masked. The extra 128 is taken back off once at the end, by subtracting 128 × the sum of the activations.<span class="sidenote-wrap"><label for="s5" class="sn-num"></label><input type="checkbox" id="s5" class="sn-toggle"><span class="sidenote">This is called offset binary. In <code>moonstt.c</code> the line is <code>acc - 128 * sm[t]</code>.</span></span></p>
+<p>One detail makes the masks safe. The weights are stored <a href="https://en.wikipedia.org/wiki/Offset_binary">offset-binary</a>: 128 is added, so each byte is 1 to 255 and never negative. (Masking a negative byte would leave its sign bits behind in the neighbouring lane.) The extra 128 is cancelled once per output, by subtracting 128 × the sum of the activations.<span class="sidenote-wrap"><label for="s12" class="sn-num"></label><input type="checkbox" id="s12" class="sn-toggle"><span class="sidenote">In <code>moonstt.c</code>: <code>acc - 128 * sm[t]</code>.</span></span></p>
 </section>
 
 <section id="where">
 <h2>5. Where the time goes</h2>
-<p>The obvious way to speed something up is to time it on the device, change one thing, and time it again. My Brain was not connected to the computer I worked on, so I built the next best thing: a tick counter for the Brain's chip that runs on a PC.</p>
+<p>The obvious way to speed something up is to time it on the device, change one thing, and time it again. My Brain was not attached to the machine I worked on, so I built the next best thing: a cycle counter for the ARM926 that runs on a PC.</p>
 <ul>
-<li><strong>The problem:</strong> a PC can run the Brain's program with an emulator called QEMU, but QEMU does not say how long things would take on the real chip. Timing it on the PC is no better: a PC has an FPU, so the decimal maths that is cheap there is expensive on the Brain.</li>
-<li><strong>The fix:</strong> record which instructions the program actually runs, and add up how many ticks each one takes on the Brain's chip, using the chip's published timings. Then add the time spent waiting for memory.</li>
+<li><strong>The problem:</strong> a PC runs the ARM binary fine under the emulator <a href="https://www.qemu.org/docs/master/user/main.html">QEMU</a>, but QEMU says nothing about time. A profile of the PC build is no better: a PC has an FPU, so the float work that is cheap there is expensive on the Brain.</li>
+<li><strong>The fix:</strong> trace which instructions the ARM binary actually executes, and cost them with the ARM926's published timings. Then add the cache misses separately.</li>
 </ul>
-<p>QEMU can write a log of every chunk of code it runs.<span class="sidenote-wrap"><label for="s6" class="sn-num"></label><input type="checkbox" id="s6" class="sn-toggle"><span class="sidenote"><code>qemu-arm -d in_asm,exec,nochain</code>. The log for a 5 s clip is tens of gigabytes, so it streams straight into the counter instead of being saved.</span></span> A small program reads that log and prices each chunk. Most instructions take one tick. There is one important exception, called a <em>stall</em>: a multiply's answer, or a number just fetched from memory, is not ready for the very next instruction. If the next instruction needs it, the chip waits one tick. A jump back to the top of a loop costs two extra ticks.<span class="sidenote-wrap"><label for="s7" class="sn-num"></label><input type="checkbox" id="s7" class="sn-toggle"><span class="sidenote">Timings from the <a href="https://developer.arm.com/documentation/ddi0198/e/">ARM926EJ-S Technical Reference Manual</a>; GCC's <a href="https://gcc.gnu.org/git/?p=gcc.git;a=blob;f=gcc/config/arm/arm926ejs.md">arm926ejs.md</a> model uses the same numbers.</span></span></p>
-<p>Memory is the other half. I ran the PC version under a tool called cachegrind, set up with a notepad (cache) the same size and shape as the Brain's, and counted how often the chip would have to go to main memory. Each trip costs a fixed number of ticks.</p>
+<p>QEMU can log every block of code it translates and every block it executes.<span class="sidenote-wrap"><label for="s13" class="sn-num"></label><input type="checkbox" id="s13" class="sn-toggle"><span class="sidenote"><code>qemu-arm -d in_asm,exec,nochain</code>. The log for a 5 s clip is tens of gigabytes, so it streams through a pipe into the counter instead of going to disk.</span></span> A small program reads that log and costs each block with a model of the ARM926's pipeline.<span class="sidenote-wrap"><label for="s14" class="sn-num"></label><input type="checkbox" id="s14" class="sn-toggle"><span class="sidenote">A <a href="https://en.wikipedia.org/wiki/Instruction_pipelining">pipeline</a> overlaps instructions like an assembly line: while one instruction executes, the next is being decoded. When an instruction needs a result that is still on the line, it has to wait; that wait is a <em>stall</em> (formally, a <a href="https://en.wikipedia.org/wiki/Hazard_(computer_architecture)#Data_hazards">data hazard</a>).</span></span> Most instructions take one cycle. A multiply-accumulate takes one cycle, but its result is not ready for the very next instruction, and neither is a value just loaded from memory: using either immediately costs a one-cycle stall. A taken branch costs two more.<span class="sidenote-wrap"><label for="s15" class="sn-num"></label><input type="checkbox" id="s15" class="sn-toggle"><span class="sidenote">Timings from the <a href="https://developer.arm.com/documentation/ddi0198/e/">ARM926EJ-S Technical Reference Manual</a>; GCC's <a href="https://gcc.gnu.org/git/?p=gcc.git;a=blob;f=gcc/config/arm/arm926ejs.md">arm926ejs.md</a> scheduling model uses the same latencies.</span></span> The soft-float routines are ARM code like everything else, so they get counted too.</p>
+<p>Memory is the other half. I ran the PC build under <a href="https://valgrind.org/docs/manual/cg-manual.html">cachegrind</a>, a cache simulator, with a cache shaped like the ARM926's: 16 KB, 4-way, 32-byte lines. Each read miss costs a fixed penalty.</p>
 
 <details class="detour">
-<summary><strong>Detour: checking the counter against the real device</strong></summary>
-<p>The cost of one trip to memory is the one number I could not look up. But the README has real timings of the first version: a 4–6 s clip takes about 5.1 times as long as the clip itself. On a 4.8 s clip, my counter finds 9.88 billion ticks of work and 20.1 million trips to memory. To match the real timing at 454 MHz, each trip must cost about <strong>70 ticks</strong>. That is a sensible number for this kind of memory, but I fitted it; I did not look it up.</p>
-<p>With that number fixed, the counter predicts the README's other timings fairly well: 5.2× for short clips (measured 4.8×) and 5.5× for a 6.6 s clip (measured about 5.5× at 8 s). Good enough to compare two versions, which is all I use it for.</p>
+<summary><strong>Detour: calibrating against the real device</strong></summary>
+<p>The miss penalty is the one number I could not look up. The README has real measurements of the original engine: a 4–6 s clip runs at about 5.1× real time.<span class="sidenote-wrap"><label for="s16" class="sn-num"></label><input type="checkbox" id="s16" class="sn-toggle"><span class="sidenote">The <em>real-time factor</em> (RTF) is processing time divided by audio length. 5× means a 4 s sentence takes 20 s to transcribe.</span></span> On a 4.8 s clip, the pipeline model counts 9.88 billion cycles and cachegrind counts 20.1 million read misses. To match 5.1× at 454 MHz, each miss has to cost about <strong>70 cycles</strong>. That is plausible for DDR2 memory behind this core, but it is a fit, not a datasheet value.</p>
+<p>With the penalty fixed, the same recipe predicts the README's other measurements reasonably well: 5.2× for short clips (measured 4.8×) and 5.5× for a 6.6 s clip (measured ~5.5× at 8 s). It is good enough to compare two builds, which is all I use it for.</p>
 </details>
 
 <figure class="widget wide" data-w="cycles">
-<figcaption><strong><em>Where the ticks go, for a 4.8-second clip.</em></strong> Estimated ticks on the Brain's chip, split by kind of work. Switch between the first version and the current one, and hover or tap a colour for details. “Memory stalls” are trips to main memory × 70 ticks.</figcaption>
+<figcaption><strong><em>Where the cycles go, 4.8-second clip.</em></strong> Estimated cycles on the ARM926, split by kind of work. Switch between the original engine and the current one, and hover or tap a segment for details. “Memory stalls” are cache misses × 70 cycles.</figcaption>
 <noscript><p>This figure needs JavaScript.</p></noscript>
 </figure>
-<p>Two things stood out in the first version. The multiplications took almost 60% of the time, so the loop that does them deserved a close look. And decimal maths done by software, which I had thought was small leftovers, took 14%: more than all of attention.</p>
-<p>One more fact shaped everything that follows. The encoder, the half that listens, costs far more than the decoder: about 85% of the time for a typical sentence. It runs over every slice of the clip, while the decoder runs once per word-piece, about 16 times for a 5 s sentence.</p>
+<p>Two things stood out in the original engine. First, the matrix multiplies took almost 60% of the time, so the inner loop deserved a close look. Second, soft-float, which the README described as small leftovers, took 14%: more than all of attention.</p>
+<p>One more fact shaped everything that follows. The encoder runs once over the whole clip, and it costs far more than the decoder: about 85% of the time for a typical sentence. The decoder runs once per output token, roughly 16 times for a 5 s sentence.</p>
 </section>
 
 <section id="kernel">
-<h2>6. Step 1: a loop that never waits</h2>
+<h2>6. Step 1: a matrix loop that never waits</h2>
 <ul>
-<li><strong>The problem:</strong> the busiest loop did 16 multiplications in 47 ticks. A perfect loop would need about 26.</li>
-<li><strong>The fix:</strong> write the loop by hand, so that nothing waits for an answer that is not ready, and nothing gets put aside in memory.</li>
+<li><strong>The problem:</strong> the matrix loop did 16 multiply-accumulates in 47 cycles. An ideal loop would need about 26.</li>
+<li><strong>The fix:</strong> <a href="https://en.wikipedia.org/wiki/Instruction_scheduling">instruction scheduling</a> by hand: order the instructions so nothing waits for a result that is not ready, and allocate registers so nothing goes through the stack.</li>
 </ul>
-<p>The loop works on two rows of weights and two slices of audio (frames) at once. That makes four running totals, so it uses four accumulators. Each weight fetched is used for both frames, and each activation for both rows, which saves fetching. That part was already right. The trouble was in the instructions the compiler wrote for it.</p>
-<p>Two problems. First, the compiler put each <code>SMLABB</code> right before the <code>SMLATT</code> that adds to the same accumulator. The second needs the first one's answer, which is not ready for one tick, so the chip stalled every time. Second, the loop needed more registers than the chip has. The compiler ran out of boxes and kept some numbers in memory (on the “stack”), fetching them back on every pass. That added extra fetches, and some of those stalled too.</p>
+<p>The engine's kernel works on a 2×2 block: two weight rows and two audio frames at a time, with four accumulators, one per row–frame pair. Each weight word loaded is used for both frames, and each activation word for both rows, which halves the loads.<span class="sidenote-wrap"><label for="s17" class="sn-num"></label><input type="checkbox" id="s17" class="sn-toggle"><span class="sidenote">This is <em>register blocking</em>, a form of <a href="https://en.wikipedia.org/wiki/Loop_nest_optimization">loop tiling</a>: compute a small tile of outputs at once so each loaded value is reused from a register.</span></span> That part was already right. The trouble was in what the compiler made of it.</p>
+<p>Each multiply-accumulate was written as a pair of instructions on the same accumulator, <code>SMLABB</code> and then <code>SMLATT</code>. The second needs the first one's result, which is not ready for one cycle, so every pair stalled. The loop also needed more registers than the CPU has. The compiler kept some pointers on the stack and reloaded them on every pass, adding loads and stores, and some of those loads stalled too.<span class="sidenote-wrap"><label for="s18" class="sn-num"></label><input type="checkbox" id="s18" class="sn-toggle"><span class="sidenote">The <em>stack</em> is an area of main memory each function uses for its local values. When a compiler runs out of registers it stores some values there and loads them back when needed. That is called <a href="https://en.wikipedia.org/wiki/Register_allocation#Spilling">register spilling</a>.</span></span></p>
 <figure class="widget wide" data-w="regs">
-<figcaption><strong><em>Inside the chip, one instruction at a time.</em></strong> The 16 boxes are the chip's registers, coloured by job. Press play: the instruction being run lights up the boxes it reads (outlined) and the box it writes (filled). Red means the chip is waiting for an answer that is not ready. The four accumulators fill up as their multiplications land. Switch between the compiler's loop and mine.</figcaption>
+<figcaption><strong><em>The register file, one cycle at a time.</em></strong> The 16 boxes are the ARM926's registers, coloured by what each one holds. Press play: the running instruction outlines the registers it reads and fills the ones it writes. A blinking red outline is a stall: the instruction is waiting for that register. The bars count the multiply-accumulates each accumulator has received. Switch between the compiler's loop and the hand-written one.</figcaption>
 <noscript><p>This figure needs JavaScript.</p></noscript>
 </figure>
-<p>My loop changes the order. It takes turns between two accumulators that do not depend on each other: <code>SMLABB</code> on one, <code>SMLABB</code> on the other, then the two <code>SMLATT</code>s. By the time an accumulator is needed again, its answer is ready. To free up a register, the two frames' activations are first woven together in memory, so one pointer walks through both. Then all 14 usable registers hold something useful, and nothing goes to the stack.<span class="sidenote-wrap"><label for="s8" class="sn-num"></label><input type="checkbox" id="s8" class="sn-toggle"><span class="sidenote">Four accumulators, two weight pointers, one activation pointer, an end marker, the mask, two weight words, two activation words and one scratch register.</span></span></p>
-<p>Here is the same thing as a timeline, every instruction and every tick:</p>
+<p>The hand-written loop reorders the work so that two independent accumulators alternate: <code>SMLABB</code> on one, <code>SMLABB</code> on the other, then the two <code>SMLATT</code>s. By the time an accumulator is needed again, its value is ready. To free a register for that, the two frames' activations are interleaved in memory first, so a single pointer walks both. Then all 14 usable registers hold live values and nothing goes through the stack.<span class="sidenote-wrap"><label for="s19" class="sn-num"></label><input type="checkbox" id="s19" class="sn-toggle"><span class="sidenote">Four accumulators, two weight pointers, one activation pointer, an end pointer, the mask, two weight words, two activation words and one scratch register. <code>sp</code> (the stack pointer) and <code>pc</code> (the program counter) are reserved. The block is also <a href="https://en.wikipedia.org/wiki/Loop_unrolling">unrolled</a> twice, so the loop's compare-and-branch is paid once per 32 MACs.</span></span> The same two loops as a timeline:</p>
 <figure class="widget wide" data-w="pipeline">
-<figcaption><strong><em>One pass of the loop, tick by tick.</em></strong> Each row is one instruction; each square is one tick. Red squares are stalls. Hover or tap an instruction to see what it waits for. Both loops do the same 16 multiplications.</figcaption>
+<figcaption><strong><em>One pass of the inner loop, cycle by cycle.</em></strong> Each row is one instruction; each square is one cycle. Red squares are stalls. Hover or tap an instruction to see what it does and what it waits for. Both loops do the same 16 multiply-accumulates.</figcaption>
 <noscript><p>This figure needs JavaScript.</p></noscript>
 </figure>
-<p>The result is 1.75 ticks per multiplication instead of 2.9. The maths is unchanged: same numbers, same totals, <strong>exactly the same output</strong>, bit for bit. The same trick, a 2×2 block with alternating accumulators, also sped up attention, from 780 to 420 million ticks.</p>
+<p>The result is 1.75 cycles per multiply-accumulate instead of 2.9, and the arithmetic is unchanged: same integers, same sums, <strong>bit-identical</strong> output. The same idea, a 2×2 block with alternating accumulators, sped up attention's scores and weighted sums from 780 to 420 million cycles.</p>
 
 <details class="detour">
-<summary><strong>Detour: weaving the frames made memory slower at first</strong></summary>
-<p>For the big layers, the program walks the input in chunks that fit the 16 KB notepad. My first woven buffer stored each pair of frames whole, which put the pieces of one chunk 8 KB apart. This notepad files things by address, and addresses 4 KB apart all compete for the same four slots. Eight pieces fighting over four slots kept throwing each other out, and trips to memory went up by half. Storing the woven buffer chunk by chunk, so one chunk's pieces sit side by side, fixed it.</p>
+<summary><strong>Detour: interleaving made the cache worse at first</strong></summary>
+<p>For the large matrices, the engine walks the input in chunks of 288 values, so a chunk of 16 frames fits the cache. My first interleaved buffer stored each pair of frames whole, so the pieces of one chunk sat 8 KB apart. In a 16 KB, 4-way <a href="https://en.wikipedia.org/wiki/Cache_placement_policies#Set-associative_cache">set-associative</a> cache, addresses 4 KB apart compete for the same four slots, and 8 pieces in four slots keep evicting each other (conflict misses). Cache misses went up by half. Storing the buffer chunk by chunk, so one chunk's pieces are contiguous, brought the misses back to where they were.</p>
 </details>
 </section>
 
 <section id="softfloat">
-<h2>7. Step 2: fewer decimal-point sums</h2>
+<h2>7. Step 2: fewer software floats</h2>
 <ul>
-<li><strong>The problem:</strong> with no FPU, adding two decimal numbers is a small program of about 65 ticks. The loop above does a whole multiply-and-add in under 2.</li>
-<li><strong>The fix:</strong> find the decimal maths that runs once for every number, and redo it with whole numbers.</li>
+<li><strong>The problem:</strong> with no FPU, one float addition is a library call of about 65 cycles. The kernel above does a multiply-accumulate in under 2.</li>
+<li><strong>The fix:</strong> find the float work that runs once per value, and redo it with <a href="https://en.wikipedia.org/wiki/Fixed-point_arithmetic">fixed-point arithmetic</a> and <a href="https://en.wikipedia.org/wiki/Lookup_table">lookup tables</a>.<span class="sidenote-wrap"><label for="s20" class="sn-num"></label><input type="checkbox" id="s20" class="sn-toggle"><span class="sidenote"><em>Fixed point</em> stores a fractional number as an integer with an implied scale, for example 0.75 as 3 with a scale of 1/4. Additions and multiplications are then integer instructions plus shifts.</span></span></li>
 </ul>
-<p>The tick counter gives a price list. On the 4.8 s clip, these are averages per call:</p>
+<p>The trace gives a price list. On the 4.8 s clip, these are averages per call:</p>
 <div class="tw"><table>
-<thead><tr><th>Operation</th><th>Ticks each</th><th>How many, first version</th></tr></thead>
+<thead><tr><th>Operation</th><th>Cycles per call</th><th>Calls, original engine</th></tr></thead>
 <tbody>
-<tr><td>Add two decimals (<code>float</code>)</td><td>~65</td><td>10.0 million</td></tr>
-<tr><td>Multiply two decimals (<code>float</code>)</td><td>~40</td><td>11.9 million</td></tr>
-<tr><td>Add two extra-precise decimals (<code>double</code>)</td><td>~145</td><td>0.85 million</td></tr>
-<tr><td>Divide two extra-precise decimals</td><td>~165</td><td>0.24 million</td></tr>
-<tr><td>Whole-number multiply-and-add (<code>SMLABB</code>)</td><td>1</td><td>—</td></tr>
+<tr><td><code>float</code> add</td><td>~65</td><td>10.0 million</td></tr>
+<tr><td><code>float</code> multiply</td><td>~40</td><td>11.9 million</td></tr>
+<tr><td><code>double</code> add</td><td>~145</td><td>0.85 million</td></tr>
+<tr><td><code>double</code> divide</td><td>~165</td><td>0.24 million</td></tr>
+<tr><td>Integer multiply-accumulate (<code>SMLABB</code>)</td><td>1</td><td>—</td></tr>
 </tbody></table></div>
-<p>Most of those calls came from five places. I rewrote each with whole numbers:</p>
+<p>Most of those calls came from five places. I rewrote each with integer arithmetic:</p>
 <div class="tw"><table>
 <thead><tr><th>Where</th><th>Before</th><th>After</th></tr></thead>
 <tbody>
-<tr><td>Turning each total back into a real size</td><td>Convert to decimal, then a decimal multiply and add</td><td>Whole-number multiply using the top 16 bits of each scale</td></tr>
-<tr><td>Layer norm (13 per audio slice in the encoder)</td><td>~7 decimal calls per number</td><td>Exact whole-number sums; one square root per slice</td></tr>
-<tr><td>First layers: tanh and group norm</td><td>~14 decimal calls per number</td><td>A lookup table, and one whole-number multiply-and-add</td></tr>
-<tr><td>Reading the recording</td><td>Extra-precise decimal maths for every sample (44,100 a second, two channels)</td><td>Whole-number sums: ~0.15 s saved per second of audio</td></tr>
-<tr><td>Tables built at start-up</td><td><code>sin</code>, <code>cos</code>, <code>exp</code> for every entry, every run</td><td>Each entry built from the previous one: ~0.08 s less per sentence</td></tr>
+<tr><td>Scaling each matrix output (dequantization)</td><td>int → float, then a float multiply and add per output</td><td>Fixed point: 16-bit mantissas multiplied as integers; the bias added at a fixed alignment</td></tr>
+<tr><td>Layer norm (13 per frame in the encoder)</td><td>~7 float calls per value, then quantized</td><td>Exact integer sums; one float square root per frame; output quantized directly</td></tr>
+<tr><td>Front end: tanh and group norm</td><td>~14 float calls per value</td><td>Lookup table with integer interpolation; <a href="https://arxiv.org/abs/1803.08494">group norm</a> folded into a per-channel multiply-add</td></tr>
+<tr><td>Reading the WAV file</td><td><code>double</code> arithmetic per sample (44.1 kHz stereo)</td><td>Integer sums: ~0.15 s saved per second of audio</td></tr>
+<tr><td>Start-up tables (rotary, exp, tanh)</td><td><code>sin</code>/<code>cos</code>/<code>exp</code> per entry, on every run</td><td>Recurrences from the <a href="https://en.wikipedia.org/wiki/List_of_trigonometric_identities#Angle_sum_and_difference_identities">angle-sum identities</a>: ~0.08 s less per utterance</td></tr>
 </tbody></table></div>
-<p>The program starts fresh for each sentence, so start-up cost is paid every time. It mattered more than it looks: clips longer than about 3.9 s also rebuilt one table with thousands of <code>sin</code> and <code>cos</code> calls.</p>
-<p>Unlike Step 1, these changes do not give exactly the same numbers, so I checked each one against the original decimal model (Step 3 explains how). None changed the accuracy beyond noise. Software decimal maths fell from 1.6 to 0.5 billion ticks on the 4.8 s clip.</p>
+<p>The daemon starts <code>moonstt</code> fresh for each utterance, so start-up cost is paid every time. It mattered more than it looks: clips longer than about 3.9 s also rebuilt the rotary-embedding table with thousands of <code>sin</code>/<code>cos</code> calls.</p>
+<p>Unlike Step 1, these changes are not bit-exact, so I checked each one against the float model (Step 3 explains how). None moved the accuracy beyond noise. Soft-float fell from 1.6 to 0.5 billion cycles on the 4.8 s clip. What is left is the rotary embeddings, the residual additions and the decoder's self-attention.</p>
 
 <details class="detour">
-<summary><strong>Detour: why 16 bits of each scale are enough</strong></summary>
-<p>Turning a total back into a real size is <em>total × activation scale × row scale + bias</em>. The chip can multiply two 16-bit numbers and keep the whole 32-bit answer, which avoids 64-bit maths: on this chip every 64-bit shift is several instructions. Keeping only 16 bits of each scale makes an error smaller than 1 part in 32,000. The next layer rounds every number to 12 bits anyway, which is 16 times rougher, so the error disappears. On the test clips, accuracy was unchanged to within 0.1 dB.</p>
+<summary><strong>Detour: why 16-bit mantissas are enough</strong></summary>
+<p>A matrix output is <em>accumulator × activation scale × row scale + bias</em>. A 32-bit ARM multiply can take two 16-bit mantissas and keep the full product, which avoids 64-bit arithmetic: each 64-bit shift is several instructions on this core. The price is a relative error under 2<sup>−15</sup>. Every output is either quantized again to 12 bits (a step of 2<sup>−11</sup> of the row's largest value) or added to the float residual stream, so an error 16 times smaller than the next rounding step does not show. On the test clips, encoder fidelity was unchanged to within 0.1 dB.</p>
 </details>
 </section>
 
 <section id="outlier">
-<h2>8. Step 3: the big values that ate the accuracy</h2>
+<h2>8. Step 3: the outlier that ate the accuracy</h2>
 <ul>
-<li><strong>The problem:</strong> the device's transcripts matched the original decimal model's on fewer than half of my test clips. I needed to know whether my changes made that worse.</li>
-<li><strong>The fix (to the measuring):</strong> compare the encoder's numbers with the decimal model's directly, instead of comparing words.</li>
-<li><strong>The fix (to the program):</strong> round one jumpy layer in two passes.</li>
+<li><strong>The problem:</strong> the engine's transcripts matched the float model on fewer than half the test clips, and I wanted to know whether my changes made that worse.</li>
+<li><strong>The fix (to the measuring):</strong> compare the encoder's output with the float model's directly, in decibels, instead of comparing words.</li>
+<li><strong>The fix (to the engine):</strong> quantize one spiky layer in two passes.</li>
 </ul>
-<p>Comparing words is a blunt test. A word only changes when two guesses are almost tied, so a small error either shows nothing or flips a word at random. The encoder's summary is a better thing to check: 288 numbers per audio slice, touched by every rounding step. I measured how close they are to the decimal model's as a signal-to-noise ratio (SNR), in decibels. Higher is better, and every 6 dB is roughly one more bit of precision.</p>
-<p>The first version scored <strong>17 dB</strong> on average, and 9.6 dB on its worst clip. That is low for 8-bit weights. So I rebuilt the encoder in Python, put each kind of rounding behind an on/off switch, and turned them on one at a time:</p>
+<p>Transcripts are a blunt measure. A word flips only when two candidates are nearly tied, so a small change either shows up as nothing or as a random flip. The encoder output is a better signal: a 288-number vector per frame that every quantization step touches. I measured it as a <a href="https://en.wikipedia.org/wiki/Signal-to-noise_ratio">signal-to-noise ratio</a> (SNR) against the float model, where higher is better and each 6 dB is about one more bit of precision.</p>
+<p>The original engine scored <strong>17 dB</strong> on average, and 9.6 dB on its worst clip. That is low for int8 weights. I rebuilt the encoder in Python, with each approximation behind a switch, and turned them on one at a time (an ablation study):</p>
 <div class="tw"><table>
-<thead><tr><th>Rounding, alone</th><th>Encoder SNR vs decimal model</th></tr></thead>
+<thead><tr><th>Approximation, alone</th><th>Encoder SNR vs float</th></tr></thead>
 <tbody>
-<tr><td>12-bit activations in the layers</td><td>58 dB</td></tr>
-<tr><td>Rounded keys and values in attention</td><td>60 dB</td></tr>
-<tr><td>Lookup tables for exp and GELU</td><td>46–62 dB</td></tr>
-<tr><td>8-bit weights</td><td>31 dB</td></tr>
-<tr><td><strong>First layers: one 11-bit ruler for the whole clip</strong></td><td><strong>21 dB</strong> (worst clip 11)</td></tr>
+<tr><td>12-bit activations in the Transformer</td><td>58 dB</td></tr>
+<tr><td>Quantized keys and values in attention</td><td>60 dB</td></tr>
+<tr><td>exp and GELU lookup tables</td><td>46–62 dB</td></tr>
+<tr><td>int8 weights</td><td>31 dB</td></tr>
+<tr><td><strong>Conv front end: one 11-bit scale for the whole clip</strong></td><td><strong>21 dB</strong> (min 11)</td></tr>
 </tbody></table></div>
-<p>The culprit was the input to the third of the first layers. It comes out of a GELU, and its numbers are jumpy: half of them are below 0.09, while a few reach 100 or more. The program rounded all of them on one ruler, sized to fit the biggest. That is the outlier problem from section 4. With 11 bits and a biggest value of 108, one mark on the ruler is 1/16. A typical value, 0.09, is about one and a half marks, so most of the signal got rounded to 0, 1 or 2 marks.</p>
+<p>The culprit was the input to the third convolution. It comes out of a GELU, and its values are spiky: half of them are below 0.09, while a few reach 100 or more in the same utterance. The engine quantized the whole tensor with one scale fitted to the largest value, the outlier problem from section 4. With 11 bits and a maximum of 108, one step is 1/16. The typical value, 0.09, is about one and a half steps, so most of the signal was rounded to 0, 1 or 2.</p>
 <figure class="widget wide" data-w="spiky">
-<figcaption><strong><em>Rounding a jumpy signal.</em></strong> Made-up numbers that behave like that layer's input: mostly small, plus a few spikes. Drag the slider to change the biggest spike, and switch between one ruler and two passes. The strip shows the first 48 numbers (grey) and their rounded versions (red); the scores below cover all of them.</figcaption>
+<figcaption><strong><em>Quantizing a spiky signal.</em></strong> A synthetic stand-in for the conv3 input: mostly small values plus a few spikes. Move the spike slider to change the largest value, and switch between one global scale and two passes. The strip shows the first 48 values (grey) and their quantized versions (red); the numbers below are for all of them.</figcaption>
 <noscript><p>This figure needs JavaScript.</p></noscript>
 </figure>
-<p>A separate ruler for each audio slice helped only a little, because the spikes are in every slice, scattered across many channels. That rules out the usual fix of moving a few big channels into the weights.<span class="sidenote-wrap"><label for="s9" class="sn-num"></label><input type="checkbox" id="s9" class="sn-toggle"><span class="sidenote">For example SmoothQuant, Xiao et al., 2022, <a href="https://arxiv.org/abs/2211.10438">arXiv:2211.10438</a>. The big-value problem is described in LLM.int8(), Dettmers et al., 2022, <a href="https://arxiv.org/abs/2208.07339">arXiv:2208.07339</a>.</span></span> What works is to round twice. The first pass is the old, rough rounding. The second pass rounds what the first one missed, the leftover, on a ruler 2,048 times finer. The layer runs on both and adds the results. That gives about 22 bits of precision for 5% more encoder work, using the same multiply loop.</p>
-<p>I also found a rounding bug on the way: numbers between half a mark and one mark became 0 instead of 1.</p>
+<p>A finer scale per frame helped only a little, because the spikes are in every frame and in many different channels. That rules out the usual trick of moving a few outlier channels into the weights.<span class="sidenote-wrap"><label for="s21" class="sn-num"></label><input type="checkbox" id="s21" class="sn-toggle"><span class="sidenote">For example SmoothQuant, Xiao et al., 2022, <a href="https://arxiv.org/abs/2211.10438">arXiv:2211.10438</a>; the outlier-feature problem is described in LLM.int8(), Dettmers et al., 2022, <a href="https://arxiv.org/abs/2208.07339">arXiv:2208.07339</a>.</span></span> What works is to quantize twice, a simple form of <em>residual quantization</em>. The first pass is the old coarse quantization. The second pass quantizes what the first one missed, the residual, with a step 2<sup>11</sup> times finer. The convolution is linear, so it runs on both and the results are added. That is about 22 bits of precision for 5% more encoder work, and the same integer kernel does both passes.</p>
+<p>I also found a rounding bug on the way. Values between half a step and one step became 0 instead of 1.</p>
 <div class="tw"><table>
-<thead><tr><th></th><th>First version</th><th>Current version</th><th>Decimal model</th></tr></thead>
+<thead><tr><th></th><th>Original engine</th><th>Current engine</th><th>Float model</th></tr></thead>
 <tbody>
-<tr><td>Encoder SNR vs decimal model, 26 clips</td><td>17.2 dB (worst 9.6)</td><td>31.1 dB (worst 27.0)</td><td>—</td></tr>
-<tr><td>Words wrong, 8 real speech clips</td><td>8.8%</td><td><strong>5.1%</strong></td><td>5.1%</td></tr>
-<tr><td>Words wrong, 18 computer-voice (espeak) clips</td><td>19.7%</td><td>15.6%</td><td>15.0%</td></tr>
-<tr><td>Transcripts identical to the decimal model's</td><td>12 of 26</td><td>18 of 26</td><td>—</td></tr>
+<tr><td>Encoder SNR vs float, 26 clips</td><td>17.2 dB (min 9.6)</td><td>31.1 dB (min 27.0)</td><td>—</td></tr>
+<tr><td><a href="https://en.wikipedia.org/wiki/Word_error_rate">Word error rate</a>, 8 real speech clips</td><td>8.8%</td><td><strong>5.1%</strong></td><td>5.1%</td></tr>
+<tr><td>Word error rate, 18 synthetic (espeak) clips</td><td>19.7%</td><td>15.6%</td><td>15.0%</td></tr>
+<tr><td>Transcripts identical to the float model's</td><td>12 of 26</td><td>18 of 26</td><td>—</td></tr>
 </tbody></table></div>
-<p>On real speech, the device now makes exactly as many mistakes as the full decimal model. What is left of the gap is from the 8-bit weights.</p>
+<p>On real speech the engine now makes the same number of mistakes as the float model. The remaining gap in encoder SNR is the int8 weights, at 31 dB.</p>
 </section>
 
 <section id="stock">
 <h2>9. Taking stock</h2>
 <div class="tw"><table>
-<thead><tr><th>Change</th><th>Ticks, 4.8 s clip (estimate)</th><th>Accuracy</th><th>Same output?</th></tr></thead>
+<thead><tr><th>Change</th><th>Cycles, 4.8 s clip (estimate)</th><th>Accuracy</th><th>Bit-exact?</th></tr></thead>
 <tbody>
-<tr><td>First version</td><td>11.3 billion (24.9 s)</td><td>8.8% words wrong</td><td>—</td></tr>
-<tr><td>Step 1: hand-written multiply loop</td><td>−2.8 billion</td><td>unchanged</td><td>yes, exactly</td></tr>
-<tr><td>Step 1: same trick for attention</td><td>−0.36 billion</td><td>unchanged</td><td>yes, exactly</td></tr>
-<tr><td>Step 2: whole numbers instead of decimals</td><td>−0.9 billion</td><td>within noise</td><td>almost (±1 step)</td></tr>
-<tr><td>Step 3: two-pass rounding</td><td>+0.2 billion</td><td>5.1% words wrong</td><td>no (better)</td></tr>
-<tr><td><strong>Current version</strong></td><td><strong>7.7 billion (16.9 s)</strong></td><td><strong>5.1% words wrong</strong></td><td></td></tr>
+<tr><td>Original engine</td><td>11.3 billion (24.9 s)</td><td>WER 8.8%</td><td>—</td></tr>
+<tr><td>Step 1: hand-scheduled matrix kernel</td><td>−2.8 billion</td><td>unchanged</td><td>yes</td></tr>
+<tr><td>Step 1: same idea for attention</td><td>−0.36 billion</td><td>unchanged</td><td>yes</td></tr>
+<tr><td>Step 2: fixed point instead of soft-float</td><td>−0.9 billion</td><td>within noise</td><td>no (~1 step)</td></tr>
+<tr><td>Step 3: two-pass conv3 input</td><td>+0.2 billion</td><td>WER 5.1%</td><td>no (better)</td></tr>
+<tr><td><strong>Current engine</strong></td><td><strong>7.7 billion (16.9 s)</strong></td><td><strong>WER 5.1%</strong></td><td></td></tr>
 </tbody></table></div>
-<p>That is about 1.5× faster. A useful bonus: the Brain build and the PC build give exactly the same encoder output, so a test on a PC also checks the device build.</p>
+<p>That is about 1.5× faster. A useful check: the ARM and PC builds produce bit-identical encoder outputs, so a regression test on a PC covers the device build.</p>
 <figure class="widget wide" data-w="rtf">
-<figcaption><strong><em>How long will I wait?</em></strong> Drag the slider to how long you speak. Blue dots are the README's timings of the first version, measured on the device. Red dots are my PC estimates for the current version; the line joins them.</figcaption>
+<figcaption><strong><em>How long will I wait?</em></strong> Drag the slider to the length of what you say. Blue dots are the README's device measurements of the original engine. Red dots are my PC estimates for the current engine; the line runs through them.</figcaption>
 <noscript><p>This figure needs JavaScript.</p></noscript>
 </figure>
 </section>
 
 <section id="failed">
 <h2>10. Things that did not help</h2>
-<div class="fail"><h4>Prefetching (<code>pld</code>)</h4><p>Asking memory for data before it is needed. On this chip it was <strong>slower</strong> (measured on the device in the first version).</p></div>
-<div class="fail"><h4>Fetching several registers at once (<code>ldm</code>)</h4><p>Also <strong>slower</strong> on the device.</p></div>
-<div class="fail"><h4>Speeding up the audio</h4><p>Shorter audio means less work, so I tried playing the clip 1.15× and 1.3× faster before transcribing. Mistakes went up from 11% to 16% of words on my test set. Not worth it.</p></div>
-<div class="fail"><h4>64-bit whole numbers for the scales</h4><p>My first whole-number version kept full 64-bit answers. It was exact, but 64-bit maths is slow on this chip, and it saved only a third of what the decimal code cost. The 16-bit version in Step 2 is what shipped.</p></div>
+<div class="fail"><h4><code>pld</code> prefetch</h4><p>Hinting the cache to fetch data ahead of use. On the ARM926 it was <strong>slower</strong> (measured on the device in the first version).</p></div>
+<div class="fail"><h4><code>ldm</code> bursts</h4><p>Loading several registers with one instruction. Also <strong>slower</strong> on the device.</p></div>
+<div class="fail"><h4>Speeding up the audio</h4><p>Fewer audio seconds mean fewer encoder frames, so I tried time-stretching the clip by 1.15× and 1.3× before transcribing. The word error rate rose from 11% to 16% on my test set. Not worth it.</p></div>
+<div class="fail"><h4>64-bit fixed point for output scaling</h4><p>My first integer version kept full 64-bit products. It was exact, but 64-bit shifts are several instructions each on this core, and it saved only a third of what the float code cost. The 16-bit-mantissa version in Step 2 is what shipped.</p></div>
 </section>
 
 <section id="daemon">
-<h2>11. The hold-to-talk program</h2>
-<p><code>moonstt-dictate</code> runs in the background and watches for the key (by default HOME, key code 172). The rules: taps shorter than 0.4 s are ignored, and recording stops at 25 s. Silence at the start and end is cut, and pauses longer than 0.5 s are shortened, so a spoken full stop can come out as a comma. A space is typed after the text unless you pass <code>-n</code>.</p>
+<h2>11. The hold-to-talk daemon</h2>
+<p><code>moonstt-dictate</code> watches the input device for the key (default 172, <code>KEY_HOMEPAGE</code>). The rules, from <code>dictate.c</code>: taps under 0.4 s are ignored, and recording stops at 25 s. Leading and trailing silence is trimmed, and pauses over 0.5 s are shortened, so a spoken full stop can turn into a comma. The text is typed with a trailing space unless you pass <code>-n</code>.</p>
 <figure class="widget wide" data-w="hud">
-<figcaption><strong><em>The on-screen pill, a to-scale mock of the 854×480 screen.</em></strong> Press and hold the HOME button (mouse, touch, or Space/Enter) and let go. Choose how text is typed and where the cursor is. The wait uses the current version's estimated speed, 3.5× the length of the clip.</figcaption>
+<figcaption><strong><em>The HUD, a to-scale mock of the 854×480 screen.</em></strong> Press and hold the HOME button (mouse, touch, or Space/Enter) and let go. Choose a typing backend and where the cursor is. The wait uses the current engine's estimated speed, 3.5× real time.</figcaption>
 <noscript><p>This figure needs JavaScript.</p></noscript>
 </figure>
-<h3>Two ways to type</h3>
+<h3>Typing backends</h3>
 <ul>
-<li><strong><code>uinput</code></strong> (preferred, used when <code>/dev/uinput</code> exists): a pretend US keyboard, so text goes to whatever has focus, console or desktop. It needs <code>CONFIG_INPUT_UINPUT=y</code> in the kernel, which <code>brain_defconfig</code> leaves off.</li>
-<li><strong><code>tty</code></strong> (fallback): pushes the text into the console's input with <code>TIOCSTI</code>. It works on the stock kernel but only reaches the console, and kernels 6.2 and later may turn it off (<code>dev.tty.legacy_tiocsti</code>).</li>
+<li><strong><code>uinput</code></strong> (preferred, automatic when <code>/dev/uinput</code> exists): a virtual US-layout keyboard, so text goes to whatever has focus, console or X. It needs <code>CONFIG_INPUT_UINPUT=y</code>, which <code>brain_defconfig</code> has off.</li>
+<li><strong><code>tty</code></strong> (fallback): <code>TIOCSTI</code> into the active virtual console. It works on the stock kernel but only reaches the console, and kernels 6.2+ may disable it (<code>dev.tty.legacy_tiocsti</code>).</li>
 </ul>
 </section>
 
@@ -280,31 +274,31 @@
 <div class="tw"><table>
 <thead><tr><th>Need</th><th>Why</th></tr></thead>
 <tbody>
-<tr><td>Microphone recording in the kernel</td><td>Added by <a href="https://github.com/brain-hackers/linux-brain/pull/41">linux-brain PR #41</a>. The microphone arrives on one channel of two; <code>moonstt</code> picks the louder one and converts it to 16 kHz.</td></tr>
-<tr><td>A kernel that reports the HOME key</td><td>The PW-SH3 key map leaves it out (see below), or pick another key with <code>-k</code>.</td></tr>
-<tr><td><code>arecord</code> (alsa-utils)</td><td>Records the sound.</td></tr>
-<tr><td>~64 MB free memory, ~28 MB storage</td><td>The model is read straight from storage as needed.</td></tr>
+<tr><td>Microphone capture in ALSA</td><td>Provided by <a href="https://github.com/brain-hackers/linux-brain/pull/41">linux-brain PR #41</a>. The codec puts the mono mic in the left slot; <code>moonstt</code> picks the louder channel and resamples to 16 kHz.</td></tr>
+<tr><td>A kernel that reports HOME</td><td>The PW-SH3 device tree leaves it unmapped (see below), or choose another key with <code>-k</code>.</td></tr>
+<tr><td><code>arecord</code> (alsa-utils)</td><td>Recording.</td></tr>
+<tr><td>~64 MB free RAM, ~28 MB storage</td><td>The model is memory-mapped.</td></tr>
 </tbody></table></div>
 <ol>
-<li><strong>Debian / Brainux:</strong> <code>make deb</code> (needs Docker), then <code>dpkg -i dist/moonstt-model_*.deb dist/moonstt_*.deb</code>. The background program starts on install.</li>
+<li><strong>Debian / Brainux:</strong> <code>make deb</code> (needs Docker), then <code>dpkg -i dist/moonstt-model_*.deb dist/moonstt_*.deb</code>. The service starts on install.</li>
 <li><strong>Buildroot:</strong> this repository is a Buildroot external tree. Add it to <code>BR2_EXTERNAL</code>, enable <code>BR2_PACKAGE_MOONSTT</code>, and build the model once with <code>tools/build-model.sh model</code>.</li>
-<li><strong>By hand:</strong> <code>make</code>, then <code>tools/build-model.sh model</code>, then copy the files over ssh (the Brain's ssh server has no sftp, so pipe through <code>cat</code>).</li>
+<li><strong>By hand:</strong> <code>make</code> for static armel binaries, <code>tools/build-model.sh model</code>, then copy the files over ssh (Dropbear has no sftp, so pipe through <code>cat</code>).</li>
 </ol>
 <p>Full steps and options are in the <a href="https://github.com/tslmy/sharp-brain-push-to-dictate#readme">README</a>.</p>
 <h3>The HOME key</h3>
-<p>The key's position exists in <code>imx28-pwsh3.dts</code> but is commented out. Replace the two <code>/* &lt;... 6 Home&gt;, */</code> comments (in <code>keymap</code> and <code>keymap-symbol</code>) with:</p>
+<p>The matrix position exists in <code>imx28-pwsh3.dts</code> but is commented out. Replace the two <code>/* &lt;... 6 Home&gt;, */</code> comments (in <code>keymap</code> and <code>keymap-symbol</code>) with:</p>
 <pre class="diagram">&lt;0 6 KEY_HOMEPAGE&gt;,   /* Home */</pre>
-<p><code>KEY_HOMEPAGE</code> does nothing on the console, so holding it types nothing by accident. That is the whole kernel change, and it is not merged upstream yet.</p>
+<p><code>KEY_HOMEPAGE</code> does nothing on the console, so holding it types nothing. This is the whole kernel change, and it is not merged upstream yet.</p>
 </section>
 
 <section id="limits">
 <h2>13. What the numbers do and do not show</h2>
 <ul>
-<li><strong>The speed-up is an estimate.</strong> The first version's timings were measured on a device. The current version's come from the PC tick counter in section 5, checked against those timings. The counter leaves out a few things, such as the chip's separate notepad for instructions. Run <code>moonstt -v</code> on a device to know for sure.</li>
-<li><strong>The test set is small.</strong> 26 clips: 8 real recordings (LibriSpeech, a JFK speech, two test sentences, a Samuel Beckett reading) and 18 computer-voice sentences. One word is about 0.4 points of “words wrong”.</li>
-<li><strong>Still about 3.5× the length of the clip.</strong> A 5 s sentence takes about 17 s. This is for taking notes, not live captions.</li>
-<li><strong>English only.</strong> Moonshine Tiny v1 knows English, and the output is limited to plain ASCII characters.</li>
-<li><strong>Kernel support needed.</strong> Microphone recording (PR #41), a mapped HOME key, and for the nicer way to type, <code>CONFIG_INPUT_UINPUT</code>.</li>
+<li><strong>The speed-up is an estimate.</strong> The original engine's numbers were measured on a device; the current engine's come from the PC model in section 5, calibrated to those measurements. It does not model the instruction cache, page faults on the memory-mapped model, or stalls that cross from one block of code into the next. Run <code>moonstt -v</code> on a device to know for sure.</li>
+<li><strong>The test set is small.</strong> 26 clips: 8 real recordings (LibriSpeech, a JFK speech, two TIMIT-style sentences, a Samuel Beckett reading) and 18 sentences from espeak. One word is about 0.4 points of word error rate.</li>
+<li><strong>Still about 3.5× real time.</strong> A 5 s sentence takes about 17 s. This is for note-taking, not live captions.</li>
+<li><strong>English only.</strong> Moonshine Tiny v1 is English, and the output vocabulary is cut to ASCII tokens.</li>
+<li><strong>Kernel support needed.</strong> Mic capture (PR #41), a mapped HOME key, and for the nice typing path, <code>CONFIG_INPUT_UINPUT</code>.</li>
 <li><strong>Background music hurts a lot.</strong> The model was not trained for it.</li>
 </ul>
 </section>
@@ -312,18 +306,19 @@
 <section id="adds-up">
 <h2>What it adds up to</h2>
 <ul>
-<li><strong>Measure first.</strong> A tick counter on a PC showed that the multiply loop kept waiting on itself, and that software decimal maths cost more than attention. Neither was visible from reading the code.</li>
-<li><strong>Step 1</strong> took the multiply loop from 2.9 to 1.75 ticks per multiplication, with exactly the same output.</li>
-<li><strong>Step 2</strong> cut software decimal maths by two thirds, and start-up by 0.08 s per sentence.</li>
-<li><strong>Step 3</strong> found that one layer's big values had cost more accuracy than squeezing the weights. Fixing it brought mistakes on real speech down to the full model's level.</li>
-<li><strong>Next:</strong> the first layers only look at nearby sound, so most of their work could happen <em>while</em> you are still talking. That would hide about 0.4 s of work per second of speech, but the program would need to stream sound in instead of waiting for a finished recording.</li>
+<li><strong>Measure first.</strong> A cycle model on a PC showed that the matrix loop stalled itself and that soft-float cost more than attention. Neither was visible from the source.</li>
+<li><strong>Step 1</strong> took the matrix loop from 2.9 to 1.75 cycles per multiply-accumulate, with identical output.</li>
+<li><strong>Step 2</strong> cut soft-float by two thirds and start-up by 0.08 s per utterance.</li>
+<li><strong>Step 3</strong> found that one layer's outliers had been costing more accuracy than int8 weights. Fixing it brought the word error rate on real speech down to the float model's.</li>
+<li><strong>Next:</strong> the conv front end only looks at nearby audio, so most of it could run <em>while</em> you are still talking. That would hide roughly 0.4 s of work per second of speech, but the daemon has to stream audio into the engine instead of writing a file.</li>
 </ul>
 <h3>Where to read more</h3>
 <ul>
-<li>ARM, <a href="https://developer.arm.com/documentation/ddi0198/e/">ARM926EJ-S Technical Reference Manual</a>: how many ticks each instruction takes.</li>
+<li>ARM, <a href="https://developer.arm.com/documentation/ddi0198/e/">ARM926EJ-S Technical Reference Manual</a>: instruction cycle timings.</li>
 <li>Jeffries et al., 2024, <a href="https://arxiv.org/abs/2410.15608">Moonshine</a>: the model.</li>
-<li>Dettmers et al., 2022, <a href="https://arxiv.org/abs/2208.07339">LLM.int8()</a>: why a few big values make 8-bit rounding hard.</li>
-<li>The repository's <a href="https://github.com/tslmy/sharp-brain-push-to-dictate/tree/main/tools/perf"><code>tools/perf</code></a> (the tick counter) and <code>tests/encsnr.py</code> (the encoder accuracy check).</li>
+<li>Gholami et al., 2021, <a href="https://arxiv.org/abs/2103.13630">A Survey of Quantization Methods</a>: quantization in general.</li>
+<li>Dettmers et al., 2022, <a href="https://arxiv.org/abs/2208.07339">LLM.int8()</a>: why a few large activations make 8-bit quantization hard.</li>
+<li>The repository's <a href="https://github.com/tslmy/sharp-brain-push-to-dictate/tree/main/tools/perf"><code>tools/perf</code></a> (the cycle model) and <code>tests/encsnr.py</code> (the encoder SNR check).</li>
 </ul>
 </section>
 
